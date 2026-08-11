@@ -33,7 +33,7 @@
     },
     "./generate": {
       "types": "./dist/generate/index.d.cts",
-      "import": "./dist/generate/index.cjs",
+      "import": "./dist/generate/index.mjs",
       "require": "./dist/generate/index.cjs"
     }
   },
@@ -50,7 +50,7 @@
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "check": "pnpm test && pnpm typecheck && pnpm api:check && pnpm lint && pnpm format:check && pnpm package:check",
-    "prepack": "pnpm build:generator",
+    "prepare": "node scripts/build-generator.mjs",
     "prepublishOnly": "pnpm check"
   },
   "dependencies": {
@@ -72,7 +72,7 @@
     "rollup-plugin-dts": "6.5.1",
     "typescript": "7.0.2",
     "vitest": "4.1.10",
-    "wrangler": "4.120.0"
+    "wrangler": "4.120.1"
   },
   "engines": {
     "node": "^20.0.0 || >=22.0.0"

@@ -12,12 +12,23 @@ configured hosts.
 
 Import the workflow from the pushed repository, or bundle its YAML with the
 Worker and generate the Workflow class without a runtime YAML-loading step.
+Review and source generation use standard Web APIs and run in Workers or
+Node.js. Workflow execution delegates repository and command work to
+`@cloudflare/ci`.
 
 ## Install
 
-Until the package is published, install it from Git. Your Git credentials must
-have access to the repository. pnpm needs explicit permission to run the
-package's generator build:
+Until the package is published, install it from Git. Your Git credentials need
+access to the repository. npm 11 and pnpm 11 need explicit permission to run
+the package's generator build:
+
+```json
+{
+  "allowScripts": {
+    "actions-compat": true
+  }
+}
+```
 
 ```yaml
 # pnpm-workspace.yaml
@@ -28,48 +39,49 @@ allowBuilds:
 ```sh
 npm install git+https://github.com/elithrar/actions-compat.git
 pnpm add git+https://github.com/elithrar/actions-compat.git
-bun add --trust git+https://github.com/elithrar/actions-compat.git
+bun add --trust git+ssh://git@github.com/elithrar/actions-compat.git
 ```
 
 ## Review your workflow
 
-Review compatibility before configuring Cloudflare infrastructure. The
-Node-safe `actions-compat/generate` entry point does not import Workers runtime
-modules:
+Review an existing YAML string before you run it:
 
 ```ts
-import { readFile } from 'node:fs/promises';
 import { reviewGitHubWorkflow } from 'actions-compat/generate';
 
-const path = '.github/workflows/actions.yml';
-const source = await readFile(path, 'utf8');
-const report = reviewGitHubWorkflow({ source, path }, { unsupported: 'error' });
+const actionsYaml = `
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pnpm test
+`;
 
-console.log(report.status);
-console.table(report.findings);
-
-if (report.status === 'blocked') {
-  process.exitCode = 1;
-}
+const report = reviewGitHubWorkflow(
+  { source: actionsYaml, path: '.github/workflows/actions.yml' },
+  { unsupported: 'error' }
+);
 ```
 
-`unsupported: 'error'` affects this static report only. It promotes known
-execution-bearing incompatibilities to errors. A report is:
+The same call works in a Worker or Node.js. `unsupported: 'error'` only changes
+the review result. It turns known runtime gaps into errors before any workflow
+commands run. The report status is:
 
 - `compatible` when it has no findings.
 - `compatible-with-warnings` when it has non-error findings, including
   informational adapter findings.
 - `blocked` when any finding is an error.
 
-Every finding has a stable code, behavior, severity, message, and source
-location. A recommendation is included when there is a concrete migration step.
-Review and generation also accept a `ParsedGitHubWorkflow`.
+Each finding includes a stable code, behavior, severity, message, and source
+location. When there is a clear migration step, it also includes a
+recommendation. You can also pass a `ParsedGitHubWorkflow` to the review or
+generator.
 
-## Before you deploy
+## Cloudflare requirements
 
-Static review and TypeScript source generation need only Node.js 22 or newer,
-pnpm 11, and access to the package repository. Running a workflow also
-requires:
+Review and TypeScript generation do not need Cloudflare bindings. Running a
+workflow through `@cloudflare/ci` requires:
 
 - Access to [Cloudflare Artifacts], which is currently in closed beta.
 - A Workers Paid plan for [Cloudflare Sandbox].
@@ -78,7 +90,7 @@ requires:
 - An Artifacts namespace and repository, plus an R2 bucket and R2 S3 credentials
   for Sandbox snapshots.
 
-The [basic example](./examples/basic) contains a complete Worker, workflow,
+The [basic example](./examples/basic) includes a complete Worker, workflow,
 Dockerfile, Wrangler configuration, and deployment walkthrough.
 
 ## Run an imported workflow
@@ -100,7 +112,7 @@ then `actions-compat` loads and evaluates the workflow from that checkout.
 The Worker needs `nodejs_compat`, an Artifacts binding, Sandbox container and
 Durable Object, Workflow binding, R2 bucket, and matching snapshot settings.
 Start from the [complete basic configuration](./examples/basic/wrangler.jsonc)
-rather than reconstructing those bindings from a partial fragment.
+instead of piecing those bindings together from partial examples.
 
 An Artifacts push starts the Workflow directly. No Queue or HTTP dispatch route
 is required. See [Deploy the basic example](./examples/basic) for the create,
@@ -129,10 +141,10 @@ export const CI = generateWorkflow<Bindings>(actionsYaml, {
 ```
 
 The root `actions-compat` export returns a Worker class. It parses and validates
-the YAML when the Worker module initializes, and it avoids the Sandbox runner
-used to load an imported workflow file. `path` supplies context for validation
-errors, results, and logs. Here, `unsupported` controls runtime behavior. On the
-`actions-compat/generate` entry point, it controls static report severity.
+the YAML when the Worker module initializes. Later repository and command work
+runs through `@cloudflare/ci`. Set `path` so errors, results, and logs name the
+source file. Here, `unsupported` controls runtime behavior. On
+`actions-compat/generate`, it only changes the review result.
 
 With plain Wrangler, load YAML imports as strings with a
 [Text module rule](https://developers.cloudflare.com/workers/wrangler/configuration/#bundling):
@@ -160,6 +172,18 @@ declare module '*.yml' {
 
 Use `generateWorkflow()` from `actions-compat/generate` when you need editable
 TypeScript source and a static compatibility report instead of a Worker class.
+Given the same `actionsYaml` string, this call works in Workers or Node.js:
+
+```ts
+import { generateWorkflow } from 'actions-compat/generate';
+
+const generated = generateWorkflow(
+  { source: actionsYaml, path: '.github/workflows/actions.yml' },
+  { unsupported: 'error' }
+);
+
+console.log(generated.report.status, generated.code);
+```
 
 Workflow secrets are injected only when mapped in the runtime options passed to
 `importGitHubWorkflow()`, `generateWorkflow()`, or `defineGitHubWorkflow()`.
@@ -185,10 +209,10 @@ The most important runtime differences are:
   that job because the raw mask cannot be persisted safely into another
   Sandbox.
 
-Set `unsupported: 'error'` at review and runtime boundaries when runner
+Use `unsupported: 'error'` in both review and runtime options if runner
 emulation, job containers, services, snapshots, remote actions, non-composite
-local actions, or reusable workflow jobs must fail instead of degrading.
-Declarative no-ops remain warnings.
+local actions, or reusable workflow jobs should stop the workflow instead of
+falling back. Declarative no-ops still warn.
 
 See the [full compatibility reference](./docs/compatibility.md) for supported
 syntax, contexts, adapters, and limits.

@@ -43,3 +43,5 @@ minimumReleaseAgeExclude:
   - '@oxlint/binding-win32-x64-msvc@1.78.0'
   - oxfmt@0.63.0
   - oxlint@1.78.0
+  - miniflare@5.20260804.0-alpha
+  - wrangler@4.120.1

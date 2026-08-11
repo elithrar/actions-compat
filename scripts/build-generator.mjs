@@ -34,18 +34,32 @@ rmSync(outputDirectory, {
   force: true,
 });
 
-await build({
-  entryPoints: [fileURLToPath(new URL('../src/generate.ts', import.meta.url))],
-  bundle: true,
-  platform: 'node',
-  format: 'cjs',
-  target: 'node20',
-  outfile: `${outputDirectory}/index.cjs`,
-});
+const generatorEntry = fileURLToPath(
+  new URL('../src/generate.ts', import.meta.url)
+);
+
+await Promise.all([
+  build({
+    entryPoints: [generatorEntry],
+    bundle: true,
+    platform: 'browser',
+    format: 'esm',
+    target: 'es2022',
+    outfile: `${outputDirectory}/index.mjs`,
+  }),
+  build({
+    entryPoints: [generatorEntry],
+    bundle: true,
+    platform: 'browser',
+    format: 'cjs',
+    target: 'es2022',
+    outfile: `${outputDirectory}/index.cjs`,
+  }),
+]);
 
 try {
   const declarations = await rollup({
-    input: fileURLToPath(new URL('../src/generate.ts', import.meta.url)),
+    input: generatorEntry,
     plugins: [
       dts({
         tsconfig: fileURLToPath(new URL('../tsconfig.json', import.meta.url)),
@@ -85,7 +99,7 @@ function writeThirdPartyLicenses() {
   });
   writeFileSync(
     join(outputDirectory, 'THIRD_PARTY_LICENSES'),
-    `Third-party software bundled in index.cjs\n\n${licenses.join('\n\n---\n\n')}\n`
+    `Third-party software bundled in index.mjs and index.cjs\n\n${licenses.join('\n\n---\n\n')}\n`
   );
 }
 

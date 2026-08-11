@@ -8,6 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
@@ -17,13 +18,25 @@ const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
 const packageJson = JSON.parse(
   readFileSync(join(packageDirectory, 'package.json'), 'utf8')
 );
+if (packageJson.scripts?.prepare !== 'node scripts/build-generator.mjs') {
+  throw new Error(
+    'Git installs must build the generator from the prepare lifecycle'
+  );
+}
 const typescriptClis = [
   fileURLToPath(
     new URL('../node_modules/@typescript/typescript6/bin/tsc6', import.meta.url)
   ),
   fileURLToPath(new URL('../node_modules/typescript/bin/tsc', import.meta.url)),
 ];
+const wranglerCli = fileURLToPath(
+  new URL('../node_modules/wrangler/bin/wrangler.js', import.meta.url)
+);
 const thirdPartyLicenseEntry = 'package/dist/generate/THIRD_PARTY_LICENSES';
+const generatorRuntimeEntries = [
+  'package/dist/generate/index.mjs',
+  'package/dist/generate/index.cjs',
+];
 const thirdPartyLicenseMarkers = [
   '@actions/expressions@0.3.61',
   '@actions/workflow-parser@0.3.61',
@@ -70,6 +83,11 @@ try {
   if (!archiveEntries.includes(thirdPartyLicenseEntry)) {
     throw new Error(`Packed archive is missing ${thirdPartyLicenseEntry}`);
   }
+  for (const entry of generatorRuntimeEntries) {
+    if (!archiveEntries.includes(entry)) {
+      throw new Error(`Packed archive is missing ${entry}`);
+    }
+  }
   const statusAfterPack = gitStatus();
   if (statusAfterPack !== statusBeforePack) {
     throw new Error('pnpm pack changed the repository worktree');
@@ -87,6 +105,24 @@ try {
     if (!thirdPartyLicenses.includes(marker)) {
       throw new Error(
         `Packed third-party licenses are missing ${JSON.stringify(marker)}`
+      );
+    }
+  }
+  for (const entry of generatorRuntimeEntries) {
+    const generatorBundle = readFileSync(
+      join(temporaryDirectory, entry),
+      'utf8'
+    );
+    const importedBuiltins = [
+      ...generatorBundle.matchAll(
+        /(?:\bfrom\s+|\bimport\s*\(|\brequire\s*\()\s*["']([^"']+)["']/g
+      ),
+    ]
+      .map((match) => match[1])
+      .filter((specifier) => specifier && isBuiltin(specifier));
+    if (importedBuiltins.length > 0) {
+      throw new Error(
+        `${entry} imports Node.js built-ins: ${[...new Set(importedBuiltins)].join(', ')}`
       );
     }
   }
@@ -208,6 +244,71 @@ void [Workflow, CiSandbox, directoryBackup, runnerOptions];
 `
   );
   writeFileSync(
+    join(consumer, 'generator-worker.ts'),
+    `import {
+  generateWorkflow,
+  reviewGitHubWorkflow,
+} from 'actions-compat/generate';
+
+const source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo ok\\n';
+
+export default {
+  fetch() {
+    const generated = generateWorkflow(source);
+    const report = reviewGitHubWorkflow(source);
+    return Response.json({
+      generated: generated.code.includes('ParsedGitHubWorkflow'),
+      status: report.status,
+    });
+  },
+};
+`
+  );
+  const generatorWorkerConfig = join(consumer, 'wrangler.generator.jsonc');
+  writeFileSync(
+    generatorWorkerConfig,
+    `${JSON.stringify(
+      {
+        name: 'actions-compat-generator-smoke',
+        main: 'generator-worker.ts',
+        compatibility_date: '2026-08-10',
+      },
+      null,
+      2
+    )}\n`
+  );
+  writeFileSync(
+    join(consumer, 'runtime-worker.ts'),
+    `import { generateWorkflow } from 'actions-compat';
+import { CiSandbox } from 'actions-compat/worker';
+
+const source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo ok\\n';
+
+export { CiSandbox };
+export const CI = generateWorkflow(source);
+
+export default {
+  fetch() {
+    return new Response('ok');
+  },
+};
+`
+  );
+  const runtimeWorkerConfig = join(consumer, 'wrangler.runtime.jsonc');
+  writeFileSync(
+    runtimeWorkerConfig,
+    `${JSON.stringify(
+      {
+        name: 'actions-compat-runtime-smoke',
+        main: 'runtime-worker.ts',
+        compatibility_date: '2026-08-10',
+        compatibility_flags: ['nodejs_compat'],
+      },
+      null,
+      2
+    )}\n`
+  );
+  writeFileSync(
     join(consumer, 'tsconfig.json'),
     `${JSON.stringify(
       {
@@ -268,6 +369,95 @@ void [Workflow, CiSandbox, directoryBackup, runnerOptions];
         }
       );
     }
+  }
+  const wranglerEnvironment = {
+    ...process.env,
+    WRANGLER_LOG_PATH: join(temporaryDirectory, 'wrangler.log'),
+    WRANGLER_REGISTRY_PATH: join(temporaryDirectory, 'wrangler-registry'),
+    WRANGLER_SEND_METRICS: 'false',
+  };
+  execFileSync(
+    process.execPath,
+    [
+      wranglerCli,
+      'deploy',
+      '--dry-run',
+      '--config',
+      generatorWorkerConfig,
+      '--outdir',
+      join(temporaryDirectory, 'wrangler-bundle'),
+    ],
+    {
+      cwd: consumer,
+      env: wranglerEnvironment,
+      stdio: 'inherit',
+    }
+  );
+  execFileSync(
+    process.execPath,
+    [
+      wranglerCli,
+      'deploy',
+      '--dry-run',
+      '--config',
+      runtimeWorkerConfig,
+      '--outdir',
+      join(temporaryDirectory, 'wrangler-runtime-bundle'),
+    ],
+    {
+      cwd: consumer,
+      env: wranglerEnvironment,
+      stdio: 'inherit',
+    }
+  );
+  const { unstable_dev: startWorker } = await import('wrangler');
+  const generatorWorker = await startWorker(
+    join(consumer, 'generator-worker.ts'),
+    {
+      config: generatorWorkerConfig,
+      experimental: {
+        disableDevRegistry: true,
+        disableExperimentalWarning: true,
+        watch: false,
+      },
+      local: true,
+      logLevel: 'none',
+    }
+  );
+  try {
+    const response = await generatorWorker.fetch('/');
+    const result = await response.json();
+    if (
+      !response.ok ||
+      !result ||
+      typeof result !== 'object' ||
+      result.generated !== true ||
+      result.status !== 'compatible'
+    ) {
+      throw new Error(
+        `Packed Worker generator smoke test failed: ${JSON.stringify(result)}`
+      );
+    }
+  } finally {
+    await generatorWorker.stop();
+  }
+  const runtimeWorker = await startWorker(join(consumer, 'runtime-worker.ts'), {
+    config: runtimeWorkerConfig,
+    experimental: {
+      disableDevRegistry: true,
+      disableExperimentalWarning: true,
+      watch: false,
+    },
+    local: true,
+    logLevel: 'none',
+  });
+  try {
+    const response = await runtimeWorker.fetch('/');
+    if (!response.ok || (await response.text()) !== 'ok') {
+      throw new Error('Packed Worker runtime smoke test failed');
+    }
+  } finally {
+    await runtimeWorker.stop();
   }
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });
