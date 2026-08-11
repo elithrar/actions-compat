@@ -2,7 +2,7 @@ import { importGitHubWorkflow } from 'actions-compat';
 
 export { CiSandbox } from 'actions-compat/worker';
 
-export class CI extends importGitHubWorkflow('.github/workflows/actions.yml') {}
+export const CI = importGitHubWorkflow('.github/workflows/actions.yml');
 
 export default {
   fetch() {

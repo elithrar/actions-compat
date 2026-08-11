@@ -16,6 +16,7 @@
     "!src/**/*.test.ts",
     "!src/**/*.d.ts",
     "dist/generate",
+    "docs",
     "examples",
     "README.md",
     "LICENSE",
