@@ -16,7 +16,7 @@ Worker and generate the Workflow class without a runtime YAML-loading step.
 ## Install
 
 Until the package is published, install it from Git. Your Git credentials must
-have access to the repository. pnpm also needs explicit permission to run the
+have access to the repository. pnpm needs explicit permission to run the
 package's generator build:
 
 ```yaml
@@ -26,7 +26,9 @@ allowBuilds:
 ```
 
 ```sh
+npm install git+https://github.com/elithrar/actions-compat.git
 pnpm add git+https://github.com/elithrar/actions-compat.git
+bun add --trust git+https://github.com/elithrar/actions-compat.git
 ```
 
 ## Review your workflow
