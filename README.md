@@ -10,8 +10,8 @@ The compatibility layer does not depend on the GitHub Actions service, API,
 common setup actions. Explicit Git and submodule remotes can still contact their
 configured hosts.
 
-Use it in two stages: import the existing workflow, then optionally generate an
-editable TypeScript definition that removes the runtime YAML-loading step.
+Import the workflow from the pushed repository, or bundle its YAML with the
+Worker and generate the Workflow class without a runtime YAML-loading step.
 
 ## Install
 
@@ -65,8 +65,9 @@ Review and generation also accept a `ParsedGitHubWorkflow`.
 
 ## Before you deploy
 
-Static review and generation need only Node.js 22 or newer, pnpm 11, and access
-to the package repository. Running an imported workflow also requires:
+Static review and TypeScript source generation need only Node.js 22 or newer,
+pnpm 11, and access to the package repository. Running a workflow also
+requires:
 
 - Access to [Cloudflare Artifacts], which is currently in closed beta.
 - A Workers Paid plan for [Cloudflare Sandbox].
@@ -80,7 +81,7 @@ Dockerfile, Wrangler configuration, and deployment walkthrough.
 
 ## Run an imported workflow
 
-Export the Sandbox Durable Object and the generated Workflow class from your
+Export the Sandbox Durable Object and the returned Workflow class from your
 Worker:
 
 ```ts
@@ -103,64 +104,63 @@ An Artifacts push starts the Workflow directly. No Queue or HTTP dispatch route
 is required. See [Deploy the basic example](./examples/basic) for the create,
 deploy, push, and inspection commands.
 
-## Generate an editable TypeScript workflow
+## Generate a TypeScript workflow
 
-`generateWorkflow()` emits an editable definition and the same compatibility
-report. Check the report before writing the generated file:
-
-```ts
-import { readFile, writeFile } from 'node:fs/promises';
-import { generateWorkflow } from 'actions-compat/generate';
-
-const path = '.github/workflows/actions.yml';
-const source = await readFile(path, 'utf8');
-const generated = generateWorkflow(
-  { source, path },
-  { exportName: 'workflow', unsupported: 'error' }
-);
-
-if (generated.report.status === 'blocked') {
-  console.table(
-    generated.report.findings.filter(({ severity }) => severity === 'error')
-  );
-  process.exitCode = 1;
-} else {
-  await writeFile('src/ci.generated.ts', generated.code);
-}
-```
-
-Generator options control the emitted export and static report. They are not
-embedded as runtime options. Pass runtime configuration separately when you
-define the Workflow:
+When the workflow YAML is already available as a string in the Worker, parse it
+and create the Cloudflare Workflow class directly:
 
 ```ts
-import {
-  defineGitHubWorkflow,
-  type ImportGitHubWorkflowOptions,
-} from 'actions-compat';
-import { workflow } from './ci.generated';
+import actionsYaml from '../.github/workflows/actions.yml';
+import { generateWorkflow } from 'actions-compat';
 
 type Bindings = {
   PACKAGE_TOKEN: string;
 };
 
-const runtimeOptions = {
+export { CiSandbox } from 'actions-compat/worker';
+export const CI = generateWorkflow<Bindings>(actionsYaml, {
+  path: '.github/workflows/actions.yml',
   vars: { RELEASE_CHANNEL: 'preview' },
   secrets: { NPM_TOKEN: 'PACKAGE_TOKEN' },
   unsupported: 'error',
-} satisfies ImportGitHubWorkflowOptions<Bindings>;
-
-export { CiSandbox } from 'actions-compat/worker';
-export const CI = defineGitHubWorkflow<Bindings>(workflow, runtimeOptions);
+});
 ```
 
-This removes the checked-in YAML dependency and the Sandbox runner used to load
-it. It keeps the `actions-compat` executor rather than lowering matrices,
-expressions, outputs, or composite actions into native `@cloudflare/ci`
-primitives. Re-run the generator when the source workflow changes.
+The root `actions-compat` export returns a Worker class. It parses and validates
+the YAML when the Worker module initializes, and it avoids the Sandbox runner
+used to load an imported workflow file. `path` supplies context for validation
+errors, results, and logs. Here, `unsupported` controls runtime behavior. On the
+`actions-compat/generate` entry point, it controls static report severity.
+
+With plain Wrangler, load YAML imports as strings with a
+[Text module rule](https://developers.cloudflare.com/workers/wrangler/configuration/#bundling):
+
+```jsonc
+{
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.yml"],
+      "fallthrough": true,
+    },
+  ],
+}
+```
+
+Declare the import type in a `.d.ts` file:
+
+```ts
+declare module '*.yml' {
+  const source: string;
+  export default source;
+}
+```
+
+Use `generateWorkflow()` from `actions-compat/generate` when you need editable
+TypeScript source and a static compatibility report instead of a Worker class.
 
 Workflow secrets are injected only when mapped in the runtime options passed to
-`importGitHubWorkflow()` or `defineGitHubWorkflow()`.
+`importGitHubWorkflow()`, `generateWorkflow()`, or `defineGitHubWorkflow()`.
 
 ## Compatibility at a glance
 

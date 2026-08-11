@@ -1129,7 +1129,7 @@ function splitUtf8(value: string, maxBytes: number): string[] {
     return [''];
   }
   const chunks: string[] = [];
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   let offset = 0;
   while (offset < bytes.byteLength) {
     let end = Math.min(offset + maxBytes, bytes.byteLength);

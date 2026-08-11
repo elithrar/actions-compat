@@ -6,8 +6,14 @@ import type {
 } from '@cloudflare/ci';
 import type { WorkflowEvent, WorkflowStep } from 'cloudflare:workers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ActionsCompatConfigurationError } from './errors';
 import { executeGitHubAction } from './executor';
-import { defineGitHubWorkflow, ignoredEventResult } from './import';
+import {
+  defineGitHubWorkflow,
+  generateWorkflow,
+  ignoredEventResult,
+} from './import';
+import { parseGitHubWorkflow } from './parse';
 
 vi.mock('@cloudflare/ci', () => ({
   CIWorkflow: class MockCIWorkflow {
@@ -38,9 +44,9 @@ vi.mock('@cloudflare/ci', () => ({
   },
 }));
 vi.mock('./compatibility', () => ({
-  normalizeWorkflowInput: vi.fn<(input: { parsed: unknown }) => unknown>(
-    (input) => input.parsed
-  ),
+  normalizeWorkflowInput: vi.fn<
+    (input: { parsed: unknown }, path?: string) => unknown
+  >((input) => input.parsed),
 }));
 vi.mock('./executor', () => ({
   executeGitHubAction: vi.fn<(...arguments_: unknown[]) => unknown>(),
@@ -49,10 +55,74 @@ vi.mock('./load', () => ({
   loadGitHubAction: vi.fn<(...arguments_: unknown[]) => unknown>(),
   validateWorkflowPath: vi.fn<(...arguments_: unknown[]) => unknown>(),
 }));
+vi.mock('./parse', () => ({
+  parseGitHubWorkflow: vi.fn<(...arguments_: unknown[]) => unknown>(),
+}));
 
 afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
+});
+
+describe('generateWorkflow', () => {
+  it('accepts a YAML string without separate source metadata', () => {
+    const source = 'on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n';
+    vi.mocked(parseGitHubWorkflow).mockReturnValueOnce({
+      path: '<workflow>',
+      workflow: {
+        on: 'push',
+        jobs: { test: { 'runs-on': 'ubuntu-latest' } },
+      },
+      warnings: [],
+    });
+
+    const Workflow = generateWorkflow(source);
+
+    expect(parseGitHubWorkflow).toHaveBeenCalledWith(source, undefined);
+    expect(Workflow.workflowPath).toBe('<workflow>');
+  });
+
+  it('creates a Worker workflow class from bundled YAML source', () => {
+    const source = 'on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n';
+    const parsed = {
+      path: '.github/workflows/actions.yml',
+      workflow: {
+        on: 'push',
+        jobs: { test: { 'runs-on': 'ubuntu-latest' } },
+      },
+      warnings: [],
+    };
+    vi.mocked(parseGitHubWorkflow).mockReturnValueOnce(parsed);
+
+    const Workflow = generateWorkflow(source, {
+      path: parsed.path,
+      unsupported: 'error',
+    });
+
+    expect(parseGitHubWorkflow).toHaveBeenCalledWith(source, parsed.path);
+    expect(Workflow.workflowPath).toBe(parsed.path);
+  });
+
+  it('validates runtime options before parsing the YAML source', () => {
+    expect(() =>
+      generateWorkflow('not valid yaml', { maxLogBytes: 0 })
+    ).toThrow(
+      expect.objectContaining<Partial<ActionsCompatConfigurationError>>({
+        code: 'INVALID_OPTION',
+        option: 'maxLogBytes',
+      })
+    );
+    expect(parseGitHubWorkflow).not.toHaveBeenCalled();
+  });
+
+  it('rejects a malformed options container', () => {
+    expect(() => generateWorkflow('on: push', null as never)).toThrow(
+      expect.objectContaining<Partial<ActionsCompatConfigurationError>>({
+        code: 'INVALID_OPTION',
+        option: 'options',
+      })
+    );
+  });
 });
 
 describe('workflow lifecycle reporting', () => {

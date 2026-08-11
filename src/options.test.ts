@@ -26,6 +26,9 @@ vi.mock('./load', () => ({
   loadGitHubAction: vi.fn<(...arguments_: unknown[]) => unknown>(),
   validateWorkflowPath: vi.fn<(...arguments_: unknown[]) => unknown>(),
 }));
+vi.mock('./parse', () => ({
+  parseGitHubWorkflow: vi.fn<(...arguments_: unknown[]) => unknown>(),
+}));
 
 function optionsWith(
   option: string,

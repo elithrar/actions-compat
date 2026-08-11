@@ -10,8 +10,9 @@ An Artifacts push starts the configured Cloudflare Workflow. For each logical
 run, `actions-compat`:
 
 1. Checks out the pushed commit through `@cloudflare/ci`.
-2. Loads and validates the workflow from that checkout, unless it was embedded
-   with `defineGitHubWorkflow()`.
+2. Loads and validates the workflow from that checkout, unless its YAML or
+   parsed definition was embedded with `generateWorkflow()` or
+   `defineGitHubWorkflow()`.
 3. Evaluates the workflow trigger, job graph, expressions, and matrix.
 4. Runs each command in a fresh Sandbox while carrying `/workspace` forward
    through snapshots.

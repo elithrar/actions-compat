@@ -42,10 +42,15 @@ export type {
 } from './expression';
 export {
   defineGitHubWorkflow,
+  generateWorkflow,
   importGitHubAction,
   importGitHubWorkflow,
 } from './import';
-export type { GitHubWorkflowClass, GitHubWorkflowInstance } from './import';
+export type {
+  GenerateGitHubWorkflowOptions,
+  GitHubWorkflowClass,
+  GitHubWorkflowInstance,
+} from './import';
 export { consoleLogger } from './logging';
 export { parseGitHubAction, parseGitHubWorkflow } from './parse';
 export type {

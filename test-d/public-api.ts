@@ -4,6 +4,7 @@ import {
   defineGitHubWorkflow,
   evaluateExpression,
   ExpressionOutputLimitError,
+  generateWorkflow,
   GitHubWorkflowRunError,
   GitHubWorkflowValidationError,
   importGitHubAction,
@@ -13,6 +14,7 @@ import {
   parseGitHubWorkflow,
   type ActionsCompatLogEvent,
   type CompatibilityWarningCode,
+  type GenerateGitHubWorkflowOptions,
   type GitHubWorkflowRunResult,
   type GitHubWorkflowClass,
   type ImportGitHubWorkflowOptions,
@@ -21,7 +23,7 @@ import {
 } from 'actions-compat';
 import {
   ActionsCompatError as GeneratorActionsCompatError,
-  generateWorkflow,
+  generateWorkflow as generateWorkflowSource,
   reviewGitHubWorkflow,
   type GeneratedWorkflow,
   type WorkflowCompatibilityReport,
@@ -42,6 +44,10 @@ const options: ImportGitHubWorkflowOptions<Bindings> = {
     },
   },
 };
+const generatedOptions: GenerateGitHubWorkflowOptions<Bindings> = {
+  ...options,
+  path: '.github/workflows/ci.yml',
+};
 
 importGitHubWorkflow<Bindings>('.github/workflows/ci.yml', options);
 const ImportedWorkflow: GitHubWorkflowClass<Bindings> =
@@ -59,6 +65,17 @@ importGitHubWorkflow<Bindings>('.github/workflows/ci.yml', {
 // @ts-expect-error A logger must implement at least one callback.
 importGitHubWorkflow('.github/workflows/ci.yml', { logger: {} });
 
+const GeneratedWorkflow: GitHubWorkflowClass<Bindings> =
+  generateWorkflow<Bindings>(
+    'on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n',
+    generatedOptions
+  );
+void GeneratedWorkflow;
+generateWorkflow<Bindings>('on: push\njobs: {}', {
+  // @ts-expect-error Binding names are checked against the user binding type.
+  secrets: { NPM_TOKEN: 'PACKAGE_TOKN' },
+});
+
 const parsed: ParsedGitHubWorkflow = parseGitHubWorkflow(`
 on: push
 jobs:
@@ -70,9 +87,9 @@ jobs:
 parseGitHubAction(JSON.stringify(parsed.workflow));
 defineGitHubWorkflow<Bindings>(parsed, options);
 
-const generated: GeneratedWorkflow = generateWorkflow({ parsed });
+const generated: GeneratedWorkflow = generateWorkflowSource({ parsed });
 const report: WorkflowCompatibilityReport = reviewGitHubWorkflow({ parsed });
-generateWorkflow({ parsed }, { unsupported: 'error' });
+generateWorkflowSource({ parsed }, { unsupported: 'error' });
 reviewGitHubWorkflow({ parsed }, { unsupported: 'error' });
 console.info(generated.code, report.status);
 

@@ -14,6 +14,9 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
+const packageJson = JSON.parse(
+  readFileSync(join(packageDirectory, 'package.json'), 'utf8')
+);
 const typescriptClis = [
   fileURLToPath(
     new URL('../node_modules/@typescript/typescript6/bin/tsc6', import.meta.url)
@@ -96,11 +99,11 @@ try {
     join(modules, 'actions-compat')
   );
   const temporaryModules = join(temporaryDirectory, 'node_modules');
-  for (const dependency of [
-    '@cloudflare/ci',
+  const consumerDependencies = new Set([
+    ...Object.keys(packageJson.dependencies),
     '@cloudflare/workers-types',
-    '@types/node',
-  ]) {
+  ]);
+  for (const dependency of consumerDependencies) {
     linkInstalledPackage(dependency, temporaryModules);
   }
   writeFileSync(
@@ -182,14 +185,26 @@ void [generated, report, error];
   writeFileSync(
     join(consumer, 'worker-consumer.ts'),
     `import {
+  generateWorkflow,
+  type GitHubWorkflowClass,
+} from 'actions-compat';
+import {
   CiSandbox,
   type DirectoryBackup,
   type RunnerOptions,
 } from 'actions-compat/worker';
 
+type Bindings = { PACKAGE_TOKEN: string };
+const Workflow: GitHubWorkflowClass<Bindings> = generateWorkflow<Bindings>(
+  'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n',
+  {
+    path: '.github/workflows/ci.yml',
+    secrets: { NPM_TOKEN: 'PACKAGE_TOKEN' },
+  }
+);
 declare const directoryBackup: DirectoryBackup;
 declare const runnerOptions: RunnerOptions;
-void [CiSandbox, directoryBackup, runnerOptions];
+void [Workflow, CiSandbox, directoryBackup, runnerOptions];
 `
   );
   writeFileSync(

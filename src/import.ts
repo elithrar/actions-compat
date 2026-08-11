@@ -9,11 +9,15 @@ import type { CiBindings } from '@cloudflare/ci/worker';
 import type { WorkflowEvent, WorkflowStep } from 'cloudflare:workers';
 import { readPushedCommitRange, type PushedCommitRange } from './changed-paths';
 import { normalizeWorkflowInput } from './compatibility';
-import { GitHubWorkflowRunError } from './errors';
+import {
+  ActionsCompatConfigurationError,
+  GitHubWorkflowRunError,
+} from './errors';
 import { executeGitHubAction } from './executor';
 import { loadGitHubAction, validateWorkflowPath } from './load';
 import { reportWorkflowRun } from './logging';
 import { validateImportOptions } from './options';
+import { parseGitHubWorkflow } from './parse';
 import { utf8Prefix } from './text';
 import type {
   CompatibilityWarning,
@@ -47,6 +51,13 @@ export type GitHubWorkflowClass<TBindings extends object = CiBindings> = {
   ): GitHubWorkflowInstance<TBindings>;
 };
 
+export type GenerateGitHubWorkflowOptions<
+  TBindings extends object = CiBindings,
+> = ImportGitHubWorkflowOptions<TBindings> & {
+  /** Path used in validation errors, results, and logs. */
+  path?: string;
+};
+
 export function importGitHubWorkflow<TBindings extends object = CiBindings>(
   workflowPath: string,
   options: ImportGitHubWorkflowOptions<TBindings> = {}
@@ -65,6 +76,24 @@ export function importGitHubWorkflow<TBindings extends object = CiBindings>(
 export const importGitHubAction = importGitHubWorkflow;
 
 /**
+ * Create a Worker workflow class from YAML source bundled with the Worker.
+ * Unlike `importGitHubWorkflow`, this does not spend a Sandbox runner loading
+ * the workflow file from the pushed repository.
+ */
+export function generateWorkflow<TBindings extends object = CiBindings>(
+  source: string,
+  options: GenerateGitHubWorkflowOptions<TBindings> = {}
+): GitHubWorkflowClass<TBindings> {
+  if (!isRecord(options)) {
+    throw new ActionsCompatConfigurationError('options', 'must be an object');
+  }
+  const { path, ...runtimeOptions } = options;
+  const validatedOptions = validateImportOptions(runtimeOptions);
+  const normalized = parseGitHubWorkflow(source, path);
+  return createEmbeddedWorkflowClass(normalized, validatedOptions);
+}
+
+/**
  * Define a workflow from a generated or programmatically constructed parsed
  * model. Unlike `importGitHubWorkflow`, this does not read the YAML file from
  * the pushed repository or spend a Sandbox runner on loading it.
@@ -75,7 +104,14 @@ export function defineGitHubWorkflow<TBindings extends object = CiBindings>(
 ): GitHubWorkflowClass<TBindings> {
   const validatedOptions = validateImportOptions(options);
   const normalized = normalizeWorkflowInput({ parsed: definition });
-  return createWorkflowClass(normalized.path, validatedOptions, async (ci) => ({
+  return createEmbeddedWorkflowClass(normalized, validatedOptions);
+}
+
+function createEmbeddedWorkflowClass<TBindings extends object>(
+  normalized: ParsedGitHubWorkflow,
+  options: ImportGitHubWorkflowOptions<TBindings>
+): GitHubWorkflowClass<TBindings> {
+  return createWorkflowClass(normalized.path, options, async (ci) => ({
     ...normalized,
     source: '',
     runner: ci,
@@ -224,6 +260,10 @@ function isArtifactsRefDeletion(
 
 function boundedMetadata(value: string): string {
   return utf8Prefix(value, 4096);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function normalizedEventFields(

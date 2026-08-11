@@ -357,9 +357,19 @@ type GitHubWorkflowClass<TBindings extends object = CiBindings> = {
     getProvider: typeof CIWorkflow.getProvider;
     new (...args: ConstructorParameters<typeof CIWorkflow<CloudflareArtifacts, CiBindings & TBindings>>): GitHubWorkflowInstance<TBindings>;
 };
+type GenerateGitHubWorkflowOptions<TBindings extends object = CiBindings> = ImportGitHubWorkflowOptions<TBindings> & {
+    /** Path used in validation errors, results, and logs. */
+    path?: string;
+};
 declare function importGitHubWorkflow<TBindings extends object = CiBindings>(workflowPath: string, options?: ImportGitHubWorkflowOptions<TBindings>): GitHubWorkflowClass<TBindings>;
 /** @deprecated Use `importGitHubWorkflow`. */
 declare const importGitHubAction: typeof importGitHubWorkflow;
+/**
+ * Create a Worker workflow class from YAML source bundled with the Worker.
+ * Unlike `importGitHubWorkflow`, this does not spend a Sandbox runner loading
+ * the workflow file from the pushed repository.
+ */
+declare function generateWorkflow<TBindings extends object = CiBindings>(source: string, options?: GenerateGitHubWorkflowOptions<TBindings>): GitHubWorkflowClass<TBindings>;
 /**
  * Define a workflow from a generated or programmatically constructed parsed
  * model. Unlike `importGitHubWorkflow`, this does not read the YAML file from
@@ -373,5 +383,5 @@ declare function parseGitHubWorkflow(source: string, path?: string): ParsedGitHu
 /** @deprecated Use `parseGitHubWorkflow`. */
 declare const parseGitHubAction: typeof parseGitHubWorkflow;
 
-export { ACTIONS_COMPAT_ERROR_CODES, ActionsCompatConfigurationError, ActionsCompatError, COMPATIBILITY_WARNING_CODES, ExpressionOutputLimitError, GitHubWorkflowRunError, GitHubWorkflowValidationError, consoleLogger, defineGitHubWorkflow, evaluateExpression, importGitHubAction, importGitHubWorkflow, interpolate, interpolateString, parseGitHubAction, parseGitHubWorkflow };
-export type { ActionsCompatErrorCode, ActionsCompatErrorContext, ActionsCompatErrorJson, ActionsCompatErrorOptions, ActionsCompatErrorPhase, ActionsCompatLogEvent, ActionsCompatLogger, CompatibilityWarning, CompatibilityWarningBehavior, CompatibilityWarningCode, ExpressionContext, ExpressionEvaluationOptions, ExpressionStatus, GitHubActionPipelineInput, GitHubAnnotation, GitHubJobResult, GitHubStepResult, GitHubWorkflow, GitHubWorkflowClass, GitHubWorkflowExecutionResult, GitHubWorkflowInstance, GitHubWorkflowPipelineInput, GitHubWorkflowRunResult, ImportGitHubActionOptions, ImportGitHubWorkflowOptions, InterpolationOptions, MatrixConfiguration, ParsedGitHubAction, ParsedGitHubWorkflow, RunDefaults, SecretBindingMap, StepOutcome, WorkflowConclusion, WorkflowEnvironment, WorkflowJob, WorkflowRunnerSelection, WorkflowScalar, WorkflowSchedule, WorkflowStep, WorkflowTrigger, WorkflowTriggerConfiguration, WorkflowTriggerEvent, WorkflowValidationIssue };
+export { ACTIONS_COMPAT_ERROR_CODES, ActionsCompatConfigurationError, ActionsCompatError, COMPATIBILITY_WARNING_CODES, ExpressionOutputLimitError, GitHubWorkflowRunError, GitHubWorkflowValidationError, consoleLogger, defineGitHubWorkflow, evaluateExpression, generateWorkflow, importGitHubAction, importGitHubWorkflow, interpolate, interpolateString, parseGitHubAction, parseGitHubWorkflow };
+export type { ActionsCompatErrorCode, ActionsCompatErrorContext, ActionsCompatErrorJson, ActionsCompatErrorOptions, ActionsCompatErrorPhase, ActionsCompatLogEvent, ActionsCompatLogger, CompatibilityWarning, CompatibilityWarningBehavior, CompatibilityWarningCode, ExpressionContext, ExpressionEvaluationOptions, ExpressionStatus, GenerateGitHubWorkflowOptions, GitHubActionPipelineInput, GitHubAnnotation, GitHubJobResult, GitHubStepResult, GitHubWorkflow, GitHubWorkflowClass, GitHubWorkflowExecutionResult, GitHubWorkflowInstance, GitHubWorkflowPipelineInput, GitHubWorkflowRunResult, ImportGitHubActionOptions, ImportGitHubWorkflowOptions, InterpolationOptions, MatrixConfiguration, ParsedGitHubAction, ParsedGitHubWorkflow, RunDefaults, SecretBindingMap, StepOutcome, WorkflowConclusion, WorkflowEnvironment, WorkflowJob, WorkflowRunnerSelection, WorkflowScalar, WorkflowSchedule, WorkflowStep, WorkflowTrigger, WorkflowTriggerConfiguration, WorkflowTriggerEvent, WorkflowValidationIssue };

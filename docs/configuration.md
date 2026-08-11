@@ -1,8 +1,9 @@
 # Configuration reference
 
-Pass runtime options to `importGitHubWorkflow()` or
-`defineGitHubWorkflow()`. Generator and review options affect only static
-analysis and generated code. They are not embedded into the runtime class.
+Pass runtime options to `importGitHubWorkflow()`, `generateWorkflow()`, or
+`defineGitHubWorkflow()`. The generator and review options from
+`actions-compat/generate` affect only static analysis and generated code. They
+are not embedded into the runtime class.
 
 ```ts
 import {
@@ -30,9 +31,9 @@ export const CI = importGitHubWorkflow<Bindings>(
 );
 ```
 
-Use the same `runtimeOptions` as the second argument to
-`defineGitHubWorkflow()` when you replace the YAML file with a generated
-definition.
+Use the same runtime options with `generateWorkflow()` when the YAML is bundled
+as text, or as the second argument to `defineGitHubWorkflow()` when you replace
+the YAML file with a generated definition.
 
 ## Import options
 
@@ -47,6 +48,10 @@ definition.
 | `unsupported`              | Defaults to `'warn'`. Use `'error'` to make execution-bearing unsupported features logical failures. Declarative no-ops remain warnings.                                             |
 | `snapshotRetentionSeconds` | Controls intermediate workspace snapshot retention. It must be a positive finite number.                                                                                             |
 
+`generateWorkflow()` also accepts `path`. It does not load that path at
+runtime. It identifies the bundled source in validation errors, results, and
+logs.
+
 Options are validated and snapshotted when the Workflow class is created.
 Invalid static options throw `ActionsCompatConfigurationError` before a
 Sandbox starts.
@@ -57,8 +62,8 @@ The Worker needs:
 
 - An Artifacts binding for the pushed source repository.
 - A Sandbox container and `CiSandbox` Durable Object binding.
-- A Workflow binding for the class returned by `importGitHubWorkflow()` or
-  `defineGitHubWorkflow()`.
+- A Workflow binding for the class returned by `importGitHubWorkflow()`,
+  `generateWorkflow()`, or `defineGitHubWorkflow()`.
 - An R2 bucket binding and matching `BACKUP_BUCKET_NAME` for workspace
   snapshots.
 - `CLOUDFLARE_ACCOUNT_ID` as a Worker variable.
