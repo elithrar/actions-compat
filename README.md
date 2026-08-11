@@ -1,5 +1,9 @@
 # actions-compat
 
+<p align="center">
+<img width="400" height="75" alt="actions-compat" src="https://github.com/user-attachments/assets/a62bde18-f474-4b56-9c27-ab33215ac787" />
+</p>
+
 `actions-compat` lets teams already using Cloudflare Artifacts, Workflows, and
 Sandbox run a shell-heavy GitHub Actions workflow without rewriting its YAML
 first. It evaluates push filters, expressions, matrices, `needs`, outputs, and
