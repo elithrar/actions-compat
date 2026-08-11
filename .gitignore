@@ -1,0 +1,13 @@
+.DS_Store
+node_modules
+*.log
+dist
+coverage
+*.local
+.env
+.env*
+.dev.vars
+.wrangler
+.cache
+.output
+tmp/

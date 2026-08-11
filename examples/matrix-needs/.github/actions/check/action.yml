@@ -1,0 +1,24 @@
+name: Run test suite
+description: Run one package test suite and return a report label.
+
+inputs:
+  suite:
+    description: Test suite name.
+    required: true
+  node:
+    description: Node version used by this matrix entry.
+    required: true
+
+outputs:
+  report:
+    description: Label for the completed test run.
+    value: ${{ steps.run.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      run: |
+        pnpm run "test:${{ inputs.suite }}"
+        echo "report=${{ inputs.suite }}-node-${{ inputs.node }}" >> "$GITHUB_OUTPUT"

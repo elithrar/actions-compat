@@ -1,0 +1,66 @@
+{
+  "name": "actions-compat",
+  "version": "0.0.0",
+  "description": "GitHub Actions workflow compatibility for Cloudflare CI",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "cloudflare",
+    "continuous-integration",
+    "github-actions",
+    "workers",
+    "workflows"
+  ],
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./worker": {
+      "types": "./src/worker.ts",
+      "import": "./src/worker.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "lint": "oxlint .",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "check": "pnpm test && pnpm typecheck && pnpm lint && pnpm format:check",
+    "prepublishOnly": "pnpm check"
+  },
+  "dependencies": {
+    "@actions/expressions": "0.3.61",
+    "@actions/workflow-parser": "0.3.61",
+    "@cloudflare/ci": "0.1.0",
+    "@types/node": "26.2.0",
+    "@types/picomatch": "4.0.3",
+    "picomatch": "4.0.5",
+    "yaml": "2.9.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260810.1",
+    "oxfmt": "0.63.0",
+    "oxlint": "1.78.0",
+    "typescript": "7.0.2",
+    "vitest": "4.1.10",
+    "wrangler": "4.120.0"
+  },
+  "engines": {
+    "node": "^20.0.0 || >=22.0.0"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "publishConfig": {
+    "access": "public"
+  }
+}
