@@ -9,6 +9,7 @@ export const RETAINED_WORKFLOW_RESULT_BYTES = 12 * 1024 * 1024;
 
 export type RunnerOutputReservation = {
   release(actualBytes: number): void;
+  cancel(): void;
 };
 
 export type ReserveRunnerOutput = (
@@ -53,28 +54,38 @@ export class WorkflowRunnerBudget {
     this.runners += 1;
     this.activeRunners += 1;
     this.reservedBytes += maximumBytes;
-    let released = false;
-    return {
-      release: (actualBytes) => {
-        if (released) {
-          return;
-        }
-        released = true;
-        this.activeRunners -= 1;
-        this.reservedBytes -= maximumBytes;
+    let settled = false;
+    const finish = (actualBytes: number, countRunner: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      this.activeRunners -= 1;
+      this.reservedBytes -= maximumBytes;
+      if (countRunner) {
         this.committedBytes += Math.min(
           maximumBytes,
           Math.max(0, Math.floor(actualBytes))
         );
-        for (const resolve of this.waiters.splice(0)) {
-          resolve();
-        }
-      },
+      } else {
+        this.runners -= 1;
+      }
+      for (const resolve of this.waiters.splice(0)) {
+        resolve();
+      }
+    };
+    return {
+      release: (actualBytes) => finish(actualBytes, true),
+      cancel: () => finish(0, false),
     };
   };
 
   private limitError(message: string): GitHubWorkflowValidationError {
-    return new GitHubWorkflowValidationError(this.workflowPath, [{ message }]);
+    return new GitHubWorkflowValidationError(this.workflowPath, [{ message }], {
+      code: 'WORKFLOW_RESOURCE_LIMIT',
+      phase: 'execute',
+      context: { feature: 'runner budget' },
+    });
   }
 }
 

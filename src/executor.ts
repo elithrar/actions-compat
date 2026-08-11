@@ -28,26 +28,33 @@ import {
   workspaceRestoreScript,
 } from './command-files';
 import {
+  containsExpressionFunctionCall,
   evaluateExpression,
   ExpressionOutputLimitError,
   hasFunctionCall,
   interpolate,
   interpolateString,
   type ExpressionContext,
-  type ExpressionEvaluationOptions,
   type ExpressionStatus,
+  type InterpolationOptions,
 } from './expression';
-import { GitHubWorkflowValidationError } from './errors';
+import {
+  ActionsCompatConfigurationError,
+  GitHubWorkflowValidationError,
+  type WorkflowValidationIssue,
+} from './errors';
 import { evaluatePushTrigger } from './events';
 import type { LoadedGitHubAction } from './load';
 import { materializeRunnerLogs, retainLogTail } from './logs';
 import { expandMatrix, matrixSuffix } from './matrix';
+import { reservedSecretBindingName } from './options';
 import {
   compileDornyPatternList,
   type DornyPredicateQuantifier,
 } from './patterns';
 import type {
   CompatibilityWarning,
+  CompatibilityWarningCode,
   GitHubAnnotation,
   GitHubJobResult,
   GitHubStepResult,
@@ -59,15 +66,21 @@ import type {
   WorkflowStep,
 } from './types';
 import { parseBoundedYaml } from './yaml';
+import { deriveCompatibilityWarnings } from './compatibility-warnings';
 import { WarningCollector } from './warnings';
+import type { CiRunnerParent } from './runner-parent';
+import { utf8Prefix } from './text';
 import {
   mergeWorkflowCommandMasks,
   MAX_WORKFLOW_COMMAND_ANNOTATIONS,
+  overlappingValueRanges,
   parseWorkflowCommands,
   redactValues,
 } from './workflow-commands';
 
 const DEFAULT_MAX_LOG_BYTES = MAX_STEP_LOG_BYTES;
+const HASH_FILES_FUNCTIONS = new Set(['hashfiles']);
+const BARE_EXPRESSION_KEYS = new Set(['if']);
 const RUNNER_TIMEOUT_MARGIN_MS = 10_000;
 const MAX_WORKFLOW_STEP_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_COMMAND_TIMEOUT_MINUTES =
@@ -112,7 +125,7 @@ type JobRuntime = {
   baseId: string;
   instanceId: string;
   matrix: Record<string, unknown>;
-  parent: CiRunnerResult;
+  parent: CiRunnerParent;
   environment: Record<string, string>;
   inheritedStepEnvironment: Record<string, string>;
   pathEntries: string[];
@@ -171,21 +184,13 @@ type LocalActionMetadata = {
   };
 };
 
-export async function executeGitHubAction<
-  TBindings extends CiBindings = CiBindings,
->(
+export async function executeGitHubAction<TBindings extends object = {}>(
   loaded: LoadedGitHubAction,
   event: WorkflowEvent<CiParams<CloudflareArtifacts>>,
-  env: TBindings,
+  env: CiBindings & TBindings,
   options: ImportGitHubActionOptions<TBindings> = {},
   pushedCommitRange?: Readonly<PushedCommitRange>
 ): Promise<GitHubWorkflowRunResult> {
-  const workflowName = scalarString(
-    loaded.workflow.name,
-    options.name ?? loaded.path
-  );
-  const collector = new WarningCollector(workflowName, options.logger);
-  collector.include(loaded.warnings);
   const maxLogBytes = options.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
   if (
     !Number.isSafeInteger(maxLogBytes) ||
@@ -202,6 +207,22 @@ export async function executeGitHubAction<
     env,
     event.instanceId,
     loaded.path
+  );
+  const sanitizePublicText = (value: string, maxBytes: number): string =>
+    redactPublicTextWithinLimit(value, secretRuntime, maxBytes);
+  const workflowName = sanitizePublicText(
+    scalarString(loaded.workflow.name, options.name ?? loaded.path),
+    MAX_PUBLIC_JOB_NAME_BYTES
+  );
+  const collector = new WarningCollector(workflowName, sanitizePublicText);
+  collector.include(
+    executionPolicyWarnings(
+      [
+        ...deriveCompatibilityWarnings(loaded.workflow, loaded.path),
+        ...loaded.warnings,
+      ],
+      options.unsupported ?? 'warn'
+    )
   );
   for (const name of secretRuntime.missing) {
     collector.add({
@@ -276,6 +297,7 @@ export async function executeGitHubAction<
         workflowResult(
           loaded,
           event.payload,
+          event.instanceId,
           workflowName,
           'skipped',
           [],
@@ -297,29 +319,6 @@ export async function executeGitHubAction<
     });
   }
 
-  if (
-    changedPaths === undefined &&
-    loaded.source.toLowerCase().includes('dorny/paths-filter@')
-  ) {
-    const changed = await findChangedPaths(
-      loaded.runner,
-      event.payload,
-      options.snapshotRetentionSeconds,
-      pushedCommitRange,
-      runnerBudget.reserve
-    );
-    changedPaths = changed.paths;
-    if (changed.error) {
-      collector.add({
-        code: 'PATHS_FILTER_DIFF_FAILED',
-        message: `Could not calculate paths-filter outputs. ${changed.error}`,
-        feature: 'dorny/paths-filter',
-        behavior: 'no-op',
-        path: loaded.path,
-      });
-    }
-  }
-
   const executor = new WorkflowExecutor(
     loaded,
     event,
@@ -329,12 +328,13 @@ export async function executeGitHubAction<
     maxLogBytes,
     changedPaths,
     pushedCommitRange,
-    runnerBudget
+    runnerBudget,
+    workflowName
   );
   return executor.run();
 }
 
-class WorkflowExecutor<TBindings extends CiBindings> {
+class WorkflowExecutor<TBindings extends object> {
   private readonly completed = new Map<string, NeedResult>();
   private readonly internalJobOutputs = new Map<
     string,
@@ -348,6 +348,10 @@ class WorkflowExecutor<TBindings extends CiBindings> {
   private retainedPublicResultBytes = 0;
   private resultPayloadTruncated = false;
   private readonly publicJobIds = new Map<string, string>();
+  private readonly runtimeStepWarnings = new Map<
+    string,
+    Map<string, CompatibilityWarning[]>
+  >();
 
   constructor(
     private readonly loaded: LoadedGitHubAction,
@@ -358,7 +362,8 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     private readonly maxLogBytes: number,
     private changedPaths: string[] | null | undefined,
     private readonly pushedCommitRange: Readonly<PushedCommitRange> | undefined,
-    private readonly runnerBudget: WorkflowRunnerBudget
+    private readonly runnerBudget: WorkflowRunnerBudget,
+    private readonly workflowName: string
   ) {}
 
   async run(): Promise<GitHubWorkflowRunResult> {
@@ -380,7 +385,12 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       const job = jobsById.get(jobId)!;
       const execution = Promise.resolve().then(async () => {
         await Promise.all(needsList(job.needs).map(schedule));
-        const results = await this.runJob(jobId, job);
+        let results: GitHubJobResult[];
+        try {
+          results = await this.runJob(jobId, job);
+        } catch (error) {
+          throw contextualizeValidationError(error, { job: jobId });
+        }
         const dependencies = needsList(job.needs).map((need) =>
           this.completed.get(need)!
         );
@@ -406,10 +416,8 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       workflowResult(
         this.loaded,
         this.event.payload,
-        scalarString(
-          this.loaded.workflow.name,
-          this.options.name ?? this.loaded.path
-        ),
+        this.event.instanceId,
+        this.workflowName,
         conclusion,
         jobs,
         this.warnings.warnings
@@ -424,10 +432,15 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         .filter((need) => !jobIds.has(need))
         .map((need) => ({
           message: `Job ${jobId} needs unknown job ${need}`,
+          job: jobId,
         }))
     );
     if (issues.length > 0) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, issues);
+      throw new GitHubWorkflowValidationError(this.loaded.path, issues, {
+        code: 'JOB_DEPENDENCY_INVALID',
+        phase: 'plan',
+        context: { feature: 'needs' },
+      });
     }
 
     const remainingNeeds = new Map(
@@ -457,9 +470,15 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       }
     }
     if (visited !== entries.length) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        { message: 'The job dependency graph contains a cycle' },
-      ]);
+      throw new GitHubWorkflowValidationError(
+        this.loaded.path,
+        [{ message: 'The job dependency graph contains a cycle' }],
+        {
+          code: 'JOB_DEPENDENCY_CYCLE',
+          phase: 'plan',
+          context: { feature: 'needs' },
+        }
+      );
     }
   }
 
@@ -475,8 +494,27 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     this.jobInstanceCount += additional;
   }
 
-  private workflowLimitError(message: string): GitHubWorkflowValidationError {
-    return new GitHubWorkflowValidationError(this.loaded.path, [{ message }]);
+  private workflowLimitError(
+    message: string,
+    options: {
+      phase?: 'plan' | 'execute';
+      context?: {
+        job?: string;
+        jobInstance?: string;
+        step?: string;
+      };
+    } = {}
+  ): GitHubWorkflowValidationError {
+    const context = { ...options.context, feature: 'workflow budget' };
+    return new GitHubWorkflowValidationError(
+      this.loaded.path,
+      [{ message, ...options.context }],
+      {
+        code: 'WORKFLOW_RESOURCE_LIMIT',
+        phase: options.phase ?? 'plan',
+        context,
+      }
+    );
   }
 
   private publicJobId(jobId: string): string {
@@ -563,7 +601,22 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       failed: status.failure,
     });
 
-    if (!conditionMatches(job.if, planningContexts, status, this.secrets)) {
+    let jobConditionMatches: boolean;
+    try {
+      jobConditionMatches = conditionMatches(
+        job.if,
+        planningContexts,
+        status,
+        this.secrets
+      );
+    } catch (error) {
+      throw contextualizeValidationError(
+        error,
+        { job: jobId },
+        { phase: 'plan', feature: `jobs.${jobId}.if` }
+      );
+    }
+    if (!jobConditionMatches) {
       return [
         this.retainJobResult(
           this.skippedJob(
@@ -578,15 +631,9 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       ];
     }
     if (job.uses) {
-      this.warnings.add({
-        code: 'REUSABLE_WORKFLOW_SKIPPED',
-        message:
-          'Reusable workflow jobs are not executed. Import the called workflow directly.',
-        feature: 'jobs.<job>.uses',
-        behavior: this.options.unsupported === 'error' ? 'error' : 'skipped',
-        job: jobId,
-        path: this.loaded.path,
-      });
+      const continued =
+        this.options.unsupported === 'error' &&
+        this.jobContinuesOnError(job, planningContexts, jobId);
       const result = this.skippedJob(
         jobId,
         job,
@@ -596,14 +643,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         needs
       );
       if (this.options.unsupported === 'error') {
-        result.conclusion = conditionValue(
-          job['continue-on-error'],
-          planningContexts,
-          false,
-          this.secrets
-        )
-          ? 'success'
-          : 'failure';
+        result.conclusion = continued ? 'success' : 'failure';
       }
       return [this.retainJobResult(result)];
     }
@@ -611,28 +651,65 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     const matrixValue = job.strategy?.matrix;
     let matrix: Record<string, unknown> | undefined;
     if (matrixValue !== undefined) {
-      const evaluated = interpolateProtected(
-        matrixValue,
-        planningContexts,
-        this.secrets,
-        {
-          status,
-          hashFiles: () => '',
-        }
-      );
-      if (!isRecord(evaluated)) {
-        throw new GitHubWorkflowValidationError(this.loaded.path, [
+      let evaluated: unknown;
+      try {
+        evaluated = interpolateProtected(
+          matrixValue,
+          planningContexts,
+          this.secrets,
           {
-            message: `Job ${jobId} strategy.matrix must evaluate to a mapping`,
-          },
-        ]);
+            status,
+            hashFiles: () => '',
+          }
+        );
+      } catch (error) {
+        throw contextualizeValidationError(
+          error,
+          { job: jobId },
+          { phase: 'plan', feature: `jobs.${jobId}.strategy.matrix` }
+        );
+      }
+      if (!isRecord(evaluated)) {
+        throw new GitHubWorkflowValidationError(
+          this.loaded.path,
+          [
+            {
+              message: `Job ${jobId} strategy.matrix must evaluate to a mapping`,
+              job: jobId,
+            },
+          ],
+          {
+            code: 'MATRIX_INVALID',
+            phase: 'plan',
+            context: { job: jobId, feature: 'strategy.matrix' },
+          }
+        );
       }
       matrix = evaluated;
-      if (containsHashFiles(matrixValue)) {
+      if (containsExpressionFunctionCall(matrixValue, HASH_FILES_FUNCTIONS)) {
         this.hashFilesWarning(jobId);
       }
     }
-    const combinations = expandMatrix(matrix);
+    let combinations: Record<string, unknown>[];
+    try {
+      combinations = expandMatrix(matrix);
+    } catch (error) {
+      throw new GitHubWorkflowValidationError(
+        this.loaded.path,
+        [
+          {
+            message: error instanceof Error ? error.message : String(error),
+            job: jobId,
+          },
+        ],
+        {
+          code: 'MATRIX_INVALID',
+          phase: 'plan',
+          context: { job: jobId, feature: 'strategy.matrix' },
+          cause: error,
+        }
+      );
+    }
     this.reserveJobInstances(Math.max(0, combinations.length - 1), jobId);
     if (combinations.length === 0) {
       return [
@@ -648,24 +725,42 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         ),
       ];
     }
-    const maxParallel = positiveInteger(
-      interpolateControl(
-        job.strategy?.['max-parallel'],
-        planningContexts,
-        this.secrets,
-        { status }
-      ),
-      combinations.length
-    );
-    const failFast = booleanValue(
-      interpolateControl(
-        job.strategy?.['fail-fast'],
-        planningContexts,
-        this.secrets,
-        { status }
-      ),
-      true
-    );
+    let maxParallel: number;
+    try {
+      maxParallel = positiveInteger(
+        interpolateControl(
+          job.strategy?.['max-parallel'],
+          planningContexts,
+          this.secrets,
+          { status }
+        ),
+        combinations.length
+      );
+    } catch (error) {
+      throw contextualizeValidationError(
+        error,
+        { job: jobId },
+        { phase: 'plan', feature: `jobs.${jobId}.strategy.max-parallel` }
+      );
+    }
+    let failFast: boolean;
+    try {
+      failFast = booleanValue(
+        interpolateControl(
+          job.strategy?.['fail-fast'],
+          planningContexts,
+          this.secrets,
+          { status }
+        ),
+        true
+      );
+    } catch (error) {
+      throw contextualizeValidationError(
+        error,
+        { job: jobId },
+        { phase: 'plan', feature: `jobs.${jobId}.strategy.fail-fast` }
+      );
+    }
     const results: Array<GitHubJobResult | undefined> = Array.from({
       length: combinations.length,
     });
@@ -681,16 +776,27 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         const value = combinations[index] ?? {};
         // Each worker serializes its own matrix queue while workers run together.
         // oxlint-disable-next-line eslint/no-await-in-loop
-        const result = await this.runJobInstance(
-          jobId,
-          job,
-          value,
-          index,
-          combinations.length,
-          maxParallel,
-          failFast,
-          needs
-        );
+        let result: GitHubJobResult;
+        try {
+          result = await this.runJobInstance(
+            jobId,
+            job,
+            value,
+            index,
+            combinations.length,
+            maxParallel,
+            failFast,
+            needs
+          );
+        } catch (error) {
+          throw contextualizeValidationError(error, {
+            job: jobId,
+            jobInstance:
+              Object.keys(value).length === 0 && combinations.length === 1
+                ? this.publicJobId(jobId)
+                : `${this.publicJobId(jobId)}[${index}]`,
+          });
+        }
         results[index] = this.retainJobResult(result);
         if (failFast && result.conclusion === 'failure') {
           stopped = true;
@@ -845,11 +951,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       this.secrets
     );
     const runnerWarning = this.checkRunner(jobId, instanceId, runsOn);
-    const unsupportedJobWarning = this.checkUnsupportedJobFeatures(
-      jobId,
-      instanceId,
-      job
-    );
+    const hasUnsupportedJobFeature = this.hasUnsupportedJobFeature(job);
     const publicMatrix = publicObjectWithinLimit(
       matrix,
       this.secrets,
@@ -867,15 +969,12 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       });
     }
     const jobNameTemplate = scalarString(job.name, publicBaseId);
-    const safeJobNameTemplate = jobNameTemplate.includes('${{')
-      ? jobNameTemplate
-      : boundedPublicString(jobNameTemplate, MAX_PUBLIC_JOB_NAME_BYTES);
     const displayName = boundedPublicString(
       publicMatrix === undefined
         ? publicBaseId
         : this.publicValue(
             interpolateStringProtected(
-              safeJobNameTemplate,
+              jobNameTemplate,
               this.runtimeContexts(runtime),
               this.secrets,
               {
@@ -889,14 +988,14 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     );
     if (
       this.options.unsupported === 'error' &&
-      (runnerWarning?.behavior === 'error' ||
-        unsupportedJobWarning?.behavior === 'error')
+      (runnerWarning?.behavior === 'error' || hasUnsupportedJobFeature)
     ) {
-      const continued = conditionValue(
-        job['continue-on-error'],
+      const continued = this.jobContinuesOnError(
+        job,
         this.runtimeContexts(runtime),
-        false,
-        this.secrets
+        jobId,
+        instanceId,
+        runtime
       );
       return {
         id: instanceId,
@@ -916,7 +1015,16 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     for (const [index, step] of (job.steps ?? []).entries()) {
       // GitHub steps share ordered environment, outputs, paths, and status.
       // oxlint-disable-next-line eslint/no-await-in-loop
-      const executed = await this.executeStep(runtime, step, index, '');
+      let executed: ExecutedStep;
+      try {
+        executed = await this.executeStep(runtime, step, index, '');
+      } catch (error) {
+        throw contextualizeValidationError(error, {
+          job: jobId,
+          jobInstance: instanceId,
+          step: step.id ?? `step-${index + 1}`,
+        });
+      }
       steps.push(this.retainStepResult(executed.result));
       if (step.id) {
         setDataProperty(runtime.steps, step.id, executed.internal);
@@ -928,6 +1036,8 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     const suppressedOutputs: string[] = [];
     let jobOutputBytes = 0;
     let jobOutputLimitExceeded = false;
+    let jobOutputEvaluationFailed = false;
+    let jobOutputEvaluationError: unknown;
     for (const [name, value] of Object.entries(job.outputs ?? {})) {
       const remainingOutputBytes = Math.min(
         MAX_JOB_OUTPUT_BYTES - jobOutputBytes,
@@ -957,7 +1067,9 @@ class WorkflowExecutor<TBindings extends CiBindings> {
           jobOutputLimitExceeded = true;
           break;
         }
-        throw error;
+        jobOutputEvaluationFailed = true;
+        jobOutputEvaluationError = error;
+        break;
       }
       const outputValue = protectWithSecretsWithinLimit(
         evaluatedOutput,
@@ -983,21 +1095,37 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         jobOutputBytes += entryBytes;
       }
     }
-    if (jobOutputLimitExceeded) {
+    if (jobOutputLimitExceeded || jobOutputEvaluationFailed) {
       for (const outputName of Object.keys(internalOutputs)) {
         delete internalOutputs[outputName];
       }
       runtime.failed = true;
-      this.warnings.add({
-        code: 'JOB_OUTPUT_LIMIT_EXCEEDED',
-        message:
-          'Job outputs exceeded the 1 MiB per-job or 50 MiB per-workflow output budget and were discarded.',
-        feature: 'job.outputs',
-        behavior: 'error',
-        job: jobId,
-        jobInstance: instanceId,
-        path: this.loaded.path,
-      });
+      this.warnings.add(
+        !jobOutputEvaluationFailed
+          ? {
+              code: 'JOB_OUTPUT_LIMIT_EXCEEDED',
+              message:
+                'Job outputs exceeded the 1 MiB per-job or 50 MiB per-workflow output budget and were discarded.',
+              feature: 'job.outputs',
+              behavior: 'error',
+              job: jobId,
+              jobInstance: instanceId,
+              path: this.loaded.path,
+            }
+          : {
+              code: 'JOB_OUTPUT_EVALUATION_FAILED',
+              message: `Job outputs could not be evaluated and were discarded: ${this.publicRuntimeMessage(
+                runtime,
+                errorMessage(jobOutputEvaluationError),
+                'Details were omitted because public job data is suppressed.'
+              )}`,
+              feature: 'job.outputs',
+              behavior: 'error',
+              job: jobId,
+              jobInstance: instanceId,
+              path: this.loaded.path,
+            }
+      );
     } else {
       this.workflowOutputBytes += jobOutputBytes;
     }
@@ -1017,37 +1145,43 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       : 'success';
     if (
       runtime.failed &&
-      conditionValue(
-        job['continue-on-error'],
-        outputContexts,
-        false,
-        this.secrets
-      )
+      this.jobContinuesOnError(job, outputContexts, jobId, instanceId, runtime)
     ) {
       conclusion = 'success';
     }
-    const name =
-      publicMatrix === undefined
-        ? publicBaseId
-        : this.publicValue(
-            interpolateStringProtected(
-              safeJobNameTemplate,
-              outputContexts,
-              this.secrets,
-              {
-                status: statusFromRuntime(runtime),
-                maxOutputBytes: MAX_PUBLIC_JOB_NAME_BYTES,
-              }
-            ),
-            runtime
-          );
+    let finalDisplayName = displayName;
+    if (publicMatrix !== undefined) {
+      try {
+        const resolvedName = this.publicValue(
+          interpolateStringProtected(
+            jobNameTemplate,
+            outputContexts,
+            this.secrets,
+            {
+              status: statusFromRuntime(runtime),
+              maxOutputBytes: MAX_PUBLIC_JOB_NAME_BYTES,
+            }
+          ),
+          runtime
+        );
+        finalDisplayName = boundedPublicString(
+          resolvedName + matrixSuffix(publicMatrix),
+          MAX_PUBLIC_JOB_NAME_BYTES
+        );
+      } catch {
+        this.runtimeJobWarning(
+          runtime,
+          'JOB_NAME_EVALUATION_FAILED',
+          'The final job display name could not be evaluated; the pre-execution name was retained.',
+          'name',
+          'emulated'
+        );
+      }
+    }
     const result: GitHubJobResult = {
       id: instanceId,
       baseId: publicBaseId,
-      name: boundedPublicString(
-        name + matrixSuffix(publicMatrix ?? {}),
-        MAX_PUBLIC_JOB_NAME_BYTES
-      ),
+      name: finalDisplayName,
       ...(Object.keys(matrix).length > 0 && publicMatrix !== undefined
         ? { matrix: publicMatrix }
         : {}),
@@ -1066,26 +1200,59 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     index: number,
     prefix: string
   ): Promise<ExecutedStep> {
+    const generatedId = `${prefix}step-${index + 1}`;
+    const stepId = step.id ? `${prefix}${step.id}` : generatedId;
     this.logicalStepCount += 1;
     if (this.logicalStepCount > MAX_LOGICAL_STEPS) {
       throw this.workflowLimitError(
-        `Workflow evaluates more than ${MAX_LOGICAL_STEPS.toLocaleString('en-US')} logical steps, including composite and synthetic steps`
+        `Workflow evaluates more than ${MAX_LOGICAL_STEPS.toLocaleString('en-US')} logical steps, including composite and synthetic steps`,
+        {
+          phase: 'execute',
+          context: {
+            job: runtime.baseId,
+            jobInstance: runtime.instanceId,
+            step: stepId,
+          },
+        }
       );
     }
-    const generatedId = `${prefix}step-${index + 1}`;
-    const stepId = step.id ? `${prefix}${step.id}` : generatedId;
-    if (containsHashFiles(step)) {
-      this.hashFilesWarning(runtime.baseId, stepId, runtime.instanceId);
+    if (
+      containsExpressionFunctionCall(step, HASH_FILES_FUNCTIONS, {
+        bareExpressionKeys: BARE_EXPRESSION_KEYS,
+      })
+    ) {
+      this.hashFilesWarning(runtime.baseId, { runtime, stepId });
     }
+    const rawNameTemplate = scalarString(
+      step.name,
+      step.uses ?? firstLine(scalarString(step.run, stepId))
+    );
+    const fallbackName = redactPublicTextWithinLimit(
+      rawNameTemplate,
+      this.secrets,
+      MAX_PUBLIC_JOB_NAME_BYTES,
+      runtime.masks
+    );
     const baseContexts = this.runtimeContexts(runtime);
     const blockedStepEnvironment: string[] = [];
-    const stepEnvironment = resolveEnvironment(
-      { ...runtime.environment, ...runtime.inheritedStepEnvironment },
-      step.env,
-      baseContexts,
-      this.secrets,
-      (variable) => blockedStepEnvironment.push(variable)
-    );
+    let stepEnvironment: Record<string, string>;
+    try {
+      stepEnvironment = resolveEnvironment(
+        { ...runtime.environment, ...runtime.inheritedStepEnvironment },
+        step.env,
+        baseContexts,
+        this.secrets,
+        (variable) => blockedStepEnvironment.push(variable)
+      );
+    } catch (error) {
+      return this.preStepEvaluationFailure(
+        runtime,
+        stepId,
+        fallbackName,
+        'env',
+        error
+      );
+    }
     const contexts = { ...baseContexts, env: stepEnvironment };
     if (blockedStepEnvironment.length > 0) {
       this.stepWarning(
@@ -1097,31 +1264,46 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         'no-op'
       );
     }
-    const rawNameTemplate = scalarString(
-      step.name,
-      step.uses ?? firstLine(scalarString(step.run, stepId))
-    );
-    const nameTemplate = rawNameTemplate.includes('${{')
-      ? rawNameTemplate
-      : boundedPublicString(rawNameTemplate, MAX_PUBLIC_JOB_NAME_BYTES);
-    const name = boundedPublicString(
-      this.publicValue(
-        interpolateStringProtected(nameTemplate, contexts, this.secrets, {
-          status: statusFromRuntime(runtime),
-          maxOutputBytes: MAX_PUBLIC_JOB_NAME_BYTES,
-        }),
-        runtime
-      ),
-      MAX_PUBLIC_JOB_NAME_BYTES
-    );
-    if (
-      !conditionMatches(
+    let name: string;
+    try {
+      name = boundedPublicString(
+        this.publicValue(
+          interpolateStringProtected(rawNameTemplate, contexts, this.secrets, {
+            status: statusFromRuntime(runtime),
+            maxOutputBytes: MAX_PUBLIC_JOB_NAME_BYTES,
+          }),
+          runtime
+        ),
+        MAX_PUBLIC_JOB_NAME_BYTES
+      );
+    } catch {
+      name = redactPublicTextWithinLimit(
+        rawNameTemplate,
+        this.secrets,
+        MAX_PUBLIC_JOB_NAME_BYTES,
+        runtime.masks
+      );
+      this.stepWarning(
+        runtime,
+        stepId,
+        'STEP_NAME_EVALUATION_FAILED',
+        'The step display name could not be evaluated and the source text was retained.',
+        'name',
+        'emulated'
+      );
+    }
+    let conditionMatched: boolean;
+    try {
+      conditionMatched = conditionMatches(
         step.if,
         contexts,
         statusFromRuntime(runtime),
         this.secrets
-      )
-    ) {
+      );
+    } catch (error) {
+      return this.preStepEvaluationFailure(runtime, stepId, name, 'if', error);
+    }
+    if (!conditionMatched) {
       return syntheticStep(
         stepId,
         name,
@@ -1131,18 +1313,25 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       );
     }
     if (step.run !== undefined) {
+      const blocked = this.dynamicMaskRunnerFailure(
+        runtime,
+        step,
+        stepId,
+        name,
+        contexts
+      );
+      if (blocked) {
+        return blocked;
+      }
       if (!runtime.checkedOut) {
-        this.warnings.add({
-          code: 'SOURCE_PRELOADED_BEFORE_CHECKOUT',
-          message:
-            'Cloudflare CI preloads source before the first command; add actions/checkout to reconstruct Git metadata.',
-          feature: 'workspace',
-          behavior: 'emulated',
-          job: runtime.baseId,
-          jobInstance: runtime.instanceId,
-          step: stepId,
-          path: this.loaded.path,
-        });
+        this.stepWarning(
+          runtime,
+          stepId,
+          'SOURCE_PRELOADED_BEFORE_CHECKOUT',
+          'Cloudflare CI preloads source before the first command; add actions/checkout to reconstruct Git metadata.',
+          'workspace',
+          'emulated'
+        );
       }
       const captureBytes = commandCaptureBytes(this.maxLogBytes);
       const maximumRunnerOutput = stepRunnerOutputReserve(
@@ -1173,8 +1362,18 @@ class WorkflowExecutor<TBindings extends CiBindings> {
           reservation
         );
       } catch (error) {
-        reservation.release(maximumRunnerOutput);
-        throw error;
+        reservation.cancel();
+        if (isWorkflowResourceError(error)) {
+          throw error;
+        }
+        return this.stepExecutionFailure(
+          runtime,
+          step,
+          stepId,
+          name,
+          contexts,
+          error
+        );
       }
       executed.result.warnings = this.mergeStepWarnings(
         runtime,
@@ -1184,16 +1383,31 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       return executed;
     }
     if (step.uses) {
-      const executed = await this.executeAction(
-        runtime,
-        step,
-        stepId,
-        name,
-        index,
-        prefix,
-        contexts,
-        stepEnvironment
-      );
+      let executed: ExecutedStep;
+      try {
+        executed = await this.executeAction(
+          runtime,
+          step,
+          stepId,
+          name,
+          index,
+          prefix,
+          contexts,
+          stepEnvironment
+        );
+      } catch (error) {
+        if (isWorkflowResourceError(error)) {
+          throw error;
+        }
+        return this.stepExecutionFailure(
+          runtime,
+          step,
+          stepId,
+          name,
+          contexts,
+          error
+        );
+      }
       executed.result.warnings = this.mergeStepWarnings(
         runtime,
         stepId,
@@ -1223,17 +1437,14 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     const uses = step.uses ?? '';
     if (uses.startsWith('./')) {
       if (!runtime.checkedOut) {
-        this.warnings.add({
-          code: 'LOCAL_ACTION_FROM_PRELOADED_SOURCE',
-          message:
-            'The local action is available from Cloudflare CI’s preloaded source before checkout.',
-          feature: 'local-actions',
-          behavior: 'emulated',
-          job: runtime.baseId,
-          jobInstance: runtime.instanceId,
-          step: stepId,
-          path: this.loaded.path,
-        });
+        this.stepWarning(
+          runtime,
+          stepId,
+          'LOCAL_ACTION_FROM_PRELOADED_SOURCE',
+          'The local action is available from Cloudflare CI’s preloaded source before checkout.',
+          'local-actions',
+          'emulated'
+        );
       }
       return this.executeCompositeAction(
         runtime,
@@ -1259,12 +1470,25 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         ['ref', 'path', 'fetch-depth', 'fetch-tags', 'submodules', 'lfs'],
         'CHECKOUT_INPUT_NOOP'
       );
+      let plan: CommandPlan;
+      try {
+        plan = checkoutPlan(inputs, this.event.payload);
+      } catch {
+        return this.actionSetupFailure(
+          runtime,
+          step,
+          stepId,
+          name,
+          contexts,
+          action
+        );
+      }
       const executed = await this.executeCommand(
         runtime,
         step,
         stepId,
         name,
-        checkoutPlan(inputs, this.event.payload),
+        plan,
         contexts,
         stepEnvironment
       );
@@ -1381,11 +1605,11 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       behavior
     );
     if (behavior === 'error') {
-      const continued = conditionValue(
-        step['continue-on-error'],
-        contexts,
-        false,
-        this.secrets
+      const continued = this.stepContinuesOnError(
+        runtime,
+        step,
+        stepId,
+        contexts
       );
       if (!continued) {
         runtime.failed = true;
@@ -1408,10 +1632,23 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     stepId: string,
     contexts: ExpressionContext
   ): number {
-    const requestedTimeoutMinutes = positiveNumber(
-      interpolateControl(step['timeout-minutes'], contexts, this.secrets),
-      runtime.timeoutMinutes
-    );
+    let requestedTimeoutMinutes: number;
+    try {
+      requestedTimeoutMinutes = positiveNumber(
+        interpolateControl(step['timeout-minutes'], contexts, this.secrets),
+        runtime.timeoutMinutes
+      );
+    } catch {
+      this.stepWarning(
+        runtime,
+        stepId,
+        'STEP_TIMEOUT_INVALID',
+        'timeout-minutes could not be evaluated; the remaining job timeout was used.',
+        'timeout-minutes',
+        'emulated'
+      );
+      return Math.min(runtime.timeoutMinutes, MAX_COMMAND_TIMEOUT_MINUTES);
+    }
     const timeoutMinutes = Math.min(
       requestedTimeoutMinutes,
       runtime.timeoutMinutes,
@@ -1443,6 +1680,17 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     stepEnvironment: Record<string, string>,
     preparedReservation?: RunnerOutputReservation
   ): Promise<ExecutedStep> {
+    const blocked = this.dynamicMaskRunnerFailure(
+      runtime,
+      step,
+      stepId,
+      name,
+      contexts,
+      preparedReservation
+    );
+    if (blocked) {
+      return blocked;
+    }
     const shell = plan.trustedAdapter
       ? (plan.shell ?? 'bash')
       : interpolateStringProtected(
@@ -1462,7 +1710,36 @@ class WorkflowExecutor<TBindings extends CiBindings> {
           this.secrets,
           { status: statusFromRuntime(runtime) }
         );
-    validateWorkingDirectory(revealWithSecrets(cwd, this.secrets));
+    try {
+      validateWorkingDirectory(revealWithSecrets(cwd, this.secrets));
+    } catch {
+      preparedReservation?.cancel();
+      const warning = this.stepWarning(
+        runtime,
+        stepId,
+        'STEP_WORKING_DIRECTORY_INVALID',
+        'working-directory must be a valid path contained by /workspace.',
+        'working-directory',
+        'error'
+      );
+      const continued = this.stepContinuesOnError(
+        runtime,
+        step,
+        stepId,
+        contexts
+      );
+      if (!continued) {
+        runtime.failed = true;
+      }
+      return syntheticStep(
+        stepId,
+        name,
+        'failure',
+        [warning],
+        {},
+        continued ? 'success' : 'failure'
+      );
+    }
     const timeoutMinutes = this.stepTimeoutMinutes(
       runtime,
       step,
@@ -1534,7 +1811,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     let runner: CiRunnerResult;
     try {
       runner = await runtime.parent.runner({
-        name: nextRunnerName(runtime, stepId),
+        name: nextRunnerName(runtime, stepId, this.secrets),
         command: transport.command,
         cwd: '.',
         env: stringRecord(runnerEnvironment),
@@ -1563,11 +1840,11 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         'runner',
         'error'
       );
-      const continued = conditionValue(
-        step['continue-on-error'],
-        contexts,
-        false,
-        this.secrets
+      const continued = this.stepContinuesOnError(
+        runtime,
+        step,
+        stepId,
+        contexts
       );
       if (!continued) {
         runtime.failed = true;
@@ -1672,11 +1949,11 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         'workflow-commands',
         'error'
       );
-      const continued = conditionValue(
-        step['continue-on-error'],
-        contexts,
-        false,
-        this.secrets
+      const continued = this.stepContinuesOnError(
+        runtime,
+        step,
+        stepId,
+        contexts
       );
       if (!continued) {
         runtime.failed = true;
@@ -1712,7 +1989,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         runtime,
         stepId,
         'DYNAMIC_MASK_DATA_BLOCKED',
-        'The step registered a dynamic mask. Public data for the rest of this job was suppressed because the raw mask cannot be persisted safely between Cloudflare runners.',
+        'The step registered a dynamic mask. Later runner-backed steps will be blocked and public data will remain suppressed because the raw mask cannot be persisted safely between Cloudflare runners.',
         'add-mask',
         'emulated'
       );
@@ -1850,15 +2127,12 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         : 'failure';
     const continued =
       outcome === 'failure' &&
-      conditionValue(step['continue-on-error'], contexts, false, this.secrets);
+      this.stepContinuesOnError(runtime, step, stepId, contexts);
     const conclusion = continued ? 'success' : outcome;
     if (outcome === 'failure' && !continued) {
       runtime.failed = true;
     }
-    const warnings = this.warnings.warnings.filter(
-      (warning) =>
-        warning.jobInstance === runtime.instanceId && warning.step === stepId
-    );
+    const warnings = this.stepWarnings(runtime, stepId);
     return {
       result: {
         id: stepId,
@@ -1905,7 +2179,25 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     callerContexts: ExpressionContext,
     stepEnvironment: Record<string, string>
   ): Promise<ExecutedStep> {
-    const actionPath = normalizeLocalActionPath(uses);
+    let actionPath: string;
+    try {
+      actionPath = normalizeLocalActionPath(uses);
+    } catch (error) {
+      return this.localActionFailure(
+        runtime,
+        step,
+        stepId,
+        name,
+        callerContexts,
+        this.localActionError(
+          runtime,
+          stepId,
+          '<invalid>',
+          'Local action path must stay inside the repository.',
+          error
+        )
+      );
+    }
     if (
       runtime.actionStack.includes(actionPath) ||
       runtime.actionStack.length >= MAX_LOCAL_ACTION_DEPTH
@@ -1920,11 +2212,11 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         'local-actions',
         'error'
       );
-      const continued = conditionValue(
-        step['continue-on-error'],
-        callerContexts,
-        false,
-        this.secrets
+      const continued = this.stepContinuesOnError(
+        runtime,
+        step,
+        stepId,
+        callerContexts
       );
       if (!continued) {
         runtime.failed = true;
@@ -1938,22 +2230,65 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         continued ? 'success' : 'failure'
       );
     }
-    const metadata = await this.loadLocalAction(runtime, actionPath, stepId);
+    const blocked = this.dynamicMaskRunnerFailure(
+      runtime,
+      step,
+      stepId,
+      name,
+      callerContexts
+    );
+    if (blocked) {
+      return blocked;
+    }
+    let metadata: LocalActionMetadata;
+    try {
+      metadata = await this.loadLocalAction(runtime, actionPath, stepId);
+    } catch (error) {
+      if (
+        error instanceof GitHubWorkflowValidationError &&
+        error.code === 'WORKFLOW_RESOURCE_LIMIT'
+      ) {
+        throw error;
+      }
+      const validation =
+        error instanceof GitHubWorkflowValidationError &&
+        error.code === 'LOCAL_ACTION_METADATA_INVALID'
+          ? error
+          : this.localActionError(
+              runtime,
+              stepId,
+              actionPath,
+              `Could not load local action ${actionPath}.`,
+              error
+            );
+      return this.localActionFailure(
+        runtime,
+        step,
+        stepId,
+        name,
+        callerContexts,
+        validation
+      );
+    }
     if (metadata.runs?.using?.toLowerCase() !== 'composite') {
       const warning = this.stepWarning(
         runtime,
         stepId,
         'LOCAL_ACTION_RUNTIME_UNSUPPORTED',
-        `Local action ${uses} uses ${metadata.runs?.using ?? 'an unknown runtime'}; only composite actions run locally.`,
+        this.publicRuntimeMessage(
+          runtime,
+          `Local action ${uses} uses ${metadata.runs?.using ?? 'an unknown runtime'}; only composite actions run locally.`,
+          'The local action uses an unsupported runtime; only composite actions run locally.'
+        ),
         'local-actions',
         this.options.unsupported === 'error' ? 'error' : 'no-op'
       );
       if (this.options.unsupported === 'error') {
-        const continued = conditionValue(
-          step['continue-on-error'],
-          callerContexts,
-          false,
-          this.secrets
+        const continued = this.stepContinuesOnError(
+          runtime,
+          step,
+          stepId,
+          callerContexts
         );
         if (!continued) {
           runtime.failed = true;
@@ -1980,8 +2315,10 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         setDataProperty(inputs, key, supplied[key]);
         continue;
       }
-      if (containsHashFiles(definition.default)) {
-        this.hashFilesWarning(runtime.baseId, stepId, runtime.instanceId);
+      if (
+        containsExpressionFunctionCall(definition.default, HASH_FILES_FUNCTIONS)
+      ) {
+        this.hashFilesWarning(runtime.baseId, { runtime, stepId });
       }
       setDataProperty(
         inputs,
@@ -2059,12 +2396,22 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       );
       // Composite steps use the same ordered state contract as job steps.
       // oxlint-disable-next-line eslint/no-await-in-loop
-      const executed = await this.executeStep(
-        nested,
-        nestedStep,
-        nestedIndex,
-        `${stepId}/`
-      );
+      let executed: ExecutedStep;
+      try {
+        executed = await this.executeStep(
+          nested,
+          nestedStep,
+          nestedIndex,
+          `${stepId}/`
+        );
+      } catch (error) {
+        throw contextualizeValidationError(error, {
+          job: runtime.baseId,
+          jobInstance: runtime.instanceId,
+          step: `${stepId}/${nestedStep.id ?? `step-${nestedIndex + 1}`}`,
+          actionPath,
+        });
+      }
       nested.actionStatus = nested.failed ? 'failure' : 'success';
       nestedStdout = appendJoinedTail(
         nestedStdout,
@@ -2187,12 +2534,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     const outcome = nested.failed ? 'failure' : 'success';
     const continued =
       nested.failed &&
-      conditionValue(
-        step['continue-on-error'],
-        callerContexts,
-        false,
-        this.secrets
-      );
+      this.stepContinuesOnError(runtime, step, stepId, callerContexts);
     if (nested.failed && !continued) {
       runtime.failed = true;
     }
@@ -2216,12 +2558,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         outputs: this.publicRecord(internalOutputs, runtime),
         summary: nestedSummary,
         annotations: nestedAnnotations,
-        warnings: this.warnings.warnings.filter(
-          (warning) =>
-            warning.job === runtime.baseId &&
-            warning.jobInstance === runtime.instanceId &&
-            (warning.step === stepId || warning.step?.startsWith(`${stepId}/`))
-        ),
+        warnings: this.compositeStepWarnings(runtime, stepId),
       },
       internal: {
         outputs: internalOutputs,
@@ -2243,7 +2580,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     let logs;
     try {
       runner = await runtime.parent.runner({
-        name: nextRunnerName(runtime, `${stepId}-metadata`),
+        name: nextRunnerName(runtime, `${stepId}-metadata`, this.secrets),
         command: 'bash -c "$ACTIONS_COMPAT_LOCAL_ACTION_SCRIPT"',
         env: {
           ACTIONS_COMPAT_ACTION_PATH: actionPath,
@@ -2267,14 +2604,26 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       );
     } catch (error) {
       reservation.release(maximumRunnerOutput);
-      throw error;
+      if (error instanceof GitHubWorkflowValidationError) {
+        throw error;
+      }
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Could not load local action ${actionPath}.`,
+        error
+      );
     }
     runtime.parent = runner;
     const offset = logs.stdout.lastIndexOf(LOCAL_ACTION_MARKER);
     if (offset < 0) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        { message: `Local action ${actionPath} returned no metadata` },
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Local action ${actionPath} returned no metadata`
+      );
     }
     const line = logs.stdout
       .slice(offset + LOCAL_ACTION_MARKER.length)
@@ -2283,40 +2632,59 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     const status = separator < 0 ? line : line?.slice(0, separator);
     const encoded = separator < 0 ? '' : (line?.slice(separator + 1) ?? '');
     if (status === 'restore-error') {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        {
-          message: `Could not restore workspace changes before loading local action ${actionPath}`,
-        },
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Could not restore workspace changes before loading local action ${actionPath}`
+      );
     }
     if (status === 'too-large') {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        {
-          message: `Local action ${actionPath} metadata exceeds the ${MAX_LOCAL_ACTION_BYTES}-byte limit`,
-        },
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Local action ${actionPath} metadata exceeds the ${MAX_LOCAL_ACTION_BYTES}-byte limit`
+      );
     }
     if (status !== 'ok' || !encoded) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        {
-          message: `Local action ${actionPath} has no action.yml or action.yaml`,
-        },
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Local action ${actionPath} has no action.yml or action.yaml`
+      );
     }
     const source = decodeBase64(encoded);
     const yaml = parseBoundedYaml(source);
     if (yaml.value === undefined) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        ...yaml.issues.map((error) => ({
-          message: `Local action ${actionPath}: ${this.publicValue(error.message, runtime)}`,
-        })),
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        yaml.issues.map((issue) => ({
+          ...issue,
+          message: `Local action ${actionPath}: ${redactPublicTextWithinLimit(
+            issue.message,
+            this.secrets,
+            4096,
+            runtime.masks
+          )}`,
+        }))
+      );
     }
     const metadata = yaml.value;
     if (!isRecord(metadata)) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        { message: `Local action ${actionPath} metadata must be a mapping` },
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Local action ${actionPath} metadata must be a mapping`
+      );
+    }
+    const metadataIssues = localActionMetadataIssues(metadata, actionPath);
+    if (metadataIssues.length > 0) {
+      throw this.localActionError(runtime, stepId, actionPath, metadataIssues);
     }
     const action = metadata as LocalActionMetadata;
     const oversizedStepIdentifier = action.runs?.steps?.some(
@@ -2325,23 +2693,257 @@ class WorkflowExecutor<TBindings extends CiBindings> {
         !fitsUtf8Limit(step.id, MAX_LOCAL_ACTION_STEP_IDENTIFIER_BYTES)
     );
     if (oversizedStepIdentifier) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        {
-          message: `Local action ${actionPath} has a step identifier exceeding the ${MAX_LOCAL_ACTION_STEP_IDENTIFIER_BYTES}-byte metadata limit`,
-        },
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Local action ${actionPath} has a step identifier exceeding the ${MAX_LOCAL_ACTION_STEP_IDENTIFIER_BYTES}-byte metadata limit`
+      );
     }
     if (
       Array.isArray(action.runs?.steps) &&
       action.runs.steps.some(hasConcurrentStepSyntax)
     ) {
-      throw new GitHubWorkflowValidationError(this.loaded.path, [
-        {
-          message: `Local action ${actionPath} uses unsupported background, wait, cancel, or parallel step syntax`,
-        },
-      ]);
+      throw this.localActionError(
+        runtime,
+        stepId,
+        actionPath,
+        `Local action ${actionPath} uses unsupported background, wait, cancel, or parallel step syntax`
+      );
     }
     return action;
+  }
+
+  private localActionError(
+    runtime: JobRuntime,
+    stepId: string,
+    actionPath: string,
+    messages: string | string[] | WorkflowValidationIssue[],
+    cause?: unknown
+  ): GitHubWorkflowValidationError {
+    const context = {
+      job: runtime.baseId,
+      jobInstance: runtime.instanceId,
+      step: stepId,
+      actionPath,
+      feature: 'local action metadata',
+    };
+    const issues: WorkflowValidationIssue[] = Array.isArray(messages)
+      ? messages.map((message) =>
+          typeof message === 'string' ? { message } : message
+        )
+      : [{ message: messages }];
+    return new GitHubWorkflowValidationError(
+      this.loaded.path,
+      issues.map((issue) => ({
+        ...issue,
+        ...context,
+      })),
+      {
+        code: 'LOCAL_ACTION_METADATA_INVALID',
+        phase: 'execute',
+        context,
+        cause,
+      }
+    );
+  }
+
+  private localActionFailure(
+    runtime: JobRuntime,
+    step: WorkflowStep,
+    stepId: string,
+    name: string,
+    contexts: ExpressionContext,
+    error: GitHubWorkflowValidationError
+  ): ExecutedStep {
+    const continued = this.stepContinuesOnError(
+      runtime,
+      step,
+      stepId,
+      contexts
+    );
+    if (!continued) {
+      runtime.failed = true;
+    }
+    const warning = this.stepWarning(
+      runtime,
+      stepId,
+      'LOCAL_ACTION_METADATA_INVALID',
+      this.publicRuntimeMessage(
+        runtime,
+        error.issues[0]?.message,
+        'Could not load the local action.'
+      ),
+      'local-actions',
+      'error'
+    );
+    const failure = syntheticStep(
+      stepId,
+      name,
+      'failure',
+      [warning],
+      {},
+      continued ? 'success' : 'failure'
+    );
+    failure.result.stderr = this.publicRuntimeMessage(
+      runtime,
+      error.message,
+      'Local action diagnostics were omitted because public job data is suppressed.',
+      this.maxLogBytes
+    );
+    return failure;
+  }
+
+  private actionSetupFailure(
+    runtime: JobRuntime,
+    step: WorkflowStep,
+    stepId: string,
+    name: string,
+    contexts: ExpressionContext,
+    action: string
+  ): ExecutedStep {
+    const warning = this.stepWarning(
+      runtime,
+      stepId,
+      'STEP_ACTION_SETUP_INVALID',
+      `${action} inputs could not be prepared safely.`,
+      action,
+      'error'
+    );
+    const continued = this.stepContinuesOnError(
+      runtime,
+      step,
+      stepId,
+      contexts
+    );
+    if (!continued) {
+      runtime.failed = true;
+    }
+    return syntheticStep(
+      stepId,
+      name,
+      'failure',
+      [warning],
+      {},
+      continued ? 'success' : 'failure'
+    );
+  }
+
+  private stepExecutionFailure(
+    runtime: JobRuntime,
+    step: WorkflowStep,
+    stepId: string,
+    name: string,
+    contexts: ExpressionContext,
+    error: unknown
+  ): ExecutedStep {
+    const message = this.publicRuntimeMessage(
+      runtime,
+      error instanceof GitHubWorkflowValidationError
+        ? error.issues[0]?.message
+        : undefined,
+      error instanceof GitHubWorkflowValidationError
+        ? 'Step preparation failed.'
+        : 'Step preparation or execution failed before a command result was available.'
+    );
+    const warning = this.stepWarning(
+      runtime,
+      stepId,
+      'STEP_EXECUTION_ERROR',
+      message,
+      error instanceof GitHubWorkflowValidationError
+        ? (error.context.feature ?? 'step')
+        : 'step',
+      'error'
+    );
+    const continued = this.stepContinuesOnError(
+      runtime,
+      step,
+      stepId,
+      contexts
+    );
+    if (!continued) {
+      runtime.failed = true;
+    }
+    const executed = syntheticStep(
+      stepId,
+      name,
+      'failure',
+      [warning],
+      {},
+      continued ? 'success' : 'failure'
+    );
+    executed.result.warnings = this.mergeStepWarnings(
+      runtime,
+      stepId,
+      executed.result.warnings
+    );
+    return executed;
+  }
+
+  private preStepEvaluationFailure(
+    runtime: JobRuntime,
+    stepId: string,
+    name: string,
+    feature: 'env' | 'if',
+    error: unknown
+  ): ExecutedStep {
+    runtime.failed = true;
+    const message = this.publicRuntimeMessage(
+      runtime,
+      error instanceof GitHubWorkflowValidationError
+        ? error.issues[0]?.message
+        : undefined,
+      `Step ${feature} could not be evaluated before execution.`
+    );
+    const warning = this.stepWarning(
+      runtime,
+      stepId,
+      'STEP_EXECUTION_ERROR',
+      message,
+      feature,
+      'error'
+    );
+    const executed = syntheticStep(
+      stepId,
+      name,
+      'failure',
+      [warning],
+      {},
+      'failure'
+    );
+    executed.result.warnings = this.mergeStepWarnings(
+      runtime,
+      stepId,
+      executed.result.warnings
+    );
+    return executed;
+  }
+
+  private stepContinuesOnError(
+    runtime: JobRuntime,
+    step: WorkflowStep,
+    stepId: string,
+    contexts: ExpressionContext
+  ): boolean {
+    try {
+      return conditionValue(
+        step['continue-on-error'],
+        contexts,
+        false,
+        this.secrets
+      );
+    } catch {
+      this.stepWarning(
+        runtime,
+        stepId,
+        'STEP_CONTINUE_ON_ERROR_INVALID',
+        'continue-on-error could not be evaluated and was treated as false.',
+        'continue-on-error',
+        'emulated'
+      );
+      return false;
+    }
   }
 
   private async pathsFilterStep(
@@ -2352,6 +2954,21 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     name: string,
     inputs: Record<string, string>
   ): Promise<ExecutedStep> {
+    if (
+      this.changedPaths === undefined &&
+      this.changedPathsPromise === undefined
+    ) {
+      const blocked = this.dynamicMaskRunnerFailure(
+        runtime,
+        step,
+        stepId,
+        name,
+        contexts
+      );
+      if (blocked) {
+        return blocked;
+      }
+    }
     const changedPaths = await this.ensureChangedPaths();
     if (!changedPaths) {
       const warning = this.stepWarning(
@@ -2570,7 +3187,9 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       'dorny/paths-filter',
       'emulated'
     );
-    return syntheticStep(stepId, name, 'success', [warning], outputs);
+    const executed = syntheticStep(stepId, name, 'success', [warning], outputs);
+    executed.result.outputs = this.publicRecord(outputs, runtime);
+    return executed;
   }
 
   private pathsFilterResourceFailure(
@@ -2589,11 +3208,11 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       'dorny/paths-filter',
       'error'
     );
-    const continued = conditionValue(
-      step['continue-on-error'],
-      contexts,
-      false,
-      this.secrets
+    const continued = this.stepContinuesOnError(
+      runtime,
+      step,
+      stepId,
+      contexts
     );
     if (!continued) {
       runtime.failed = true;
@@ -2816,34 +3435,12 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     });
   }
 
-  private checkUnsupportedJobFeatures(
-    jobId: string,
-    instanceId: string,
-    job: WorkflowJob
-  ): CompatibilityWarning | undefined {
-    const feature =
-      job.snapshot !== undefined
-        ? 'snapshot'
-        : job.services
-          ? 'services'
-          : job.container
-            ? 'container'
-            : undefined;
-    if (!feature || this.options.unsupported !== 'error') {
-      return undefined;
-    }
-    return this.warnings.add({
-      code: 'JOB_RUNTIME_FEATURE_UNSUPPORTED',
-      message:
-        feature === 'snapshot'
-          ? 'GitHub custom runner image generation is not available in the Cloudflare Sandbox runtime.'
-          : `Job ${feature} are not available in the stock Cloudflare Sandbox runtime.`,
-      feature,
-      behavior: 'error',
-      job: jobId,
-      jobInstance: instanceId,
-      path: this.loaded.path,
-    });
+  private hasUnsupportedJobFeature(job: WorkflowJob): boolean {
+    return (
+      job.snapshot !== undefined ||
+      job.services !== undefined ||
+      job.container !== undefined
+    );
   }
 
   private skippedJob(
@@ -2929,21 +3526,129 @@ class WorkflowExecutor<TBindings extends CiBindings> {
   private stepWarning(
     runtime: JobRuntime,
     stepId: string,
-    code: string,
+    code: CompatibilityWarningCode,
     message: string,
     feature: string,
     behavior: CompatibilityWarning['behavior']
   ): CompatibilityWarning {
-    return this.warnings.add({
+    const blocked = runtime.workflowCommandSafety.publicDataBlocked;
+    const safeBlockedDetail =
+      code === 'DYNAMIC_MASK_DATA_BLOCKED' ||
+      code === 'DYNAMIC_MASK_RUNNER_BLOCKED';
+    const warning = this.warnings.add({
       code,
-      message,
-      feature,
+      message:
+        blocked && !safeBlockedDetail
+          ? 'Warning details were omitted because public job data is suppressed after a dynamic mask.'
+          : redactPublicTextWithinLimit(
+              message,
+              this.secrets,
+              4096,
+              runtime.masks
+            ),
+      feature:
+        blocked && !safeBlockedDetail
+          ? 'runtime'
+          : redactPublicTextWithinLimit(
+              feature,
+              this.secrets,
+              1024,
+              runtime.masks
+            ),
       behavior,
       job: runtime.baseId,
       jobInstance: runtime.instanceId,
-      step: stepId,
+      step:
+        blocked && runtime.actionPath
+          ? '<suppressed>'
+          : redactPublicTextWithinLimit(
+              stepId,
+              this.secrets,
+              1024,
+              runtime.masks
+            ),
       path: this.loaded.path,
     });
+    const instanceWarnings =
+      this.runtimeStepWarnings.get(runtime.instanceId) ?? new Map();
+    const stepWarnings = instanceWarnings.get(stepId) ?? [];
+    stepWarnings.push(warning);
+    instanceWarnings.set(stepId, stepWarnings);
+    this.runtimeStepWarnings.set(runtime.instanceId, instanceWarnings);
+    return warning;
+  }
+
+  private runtimeJobWarning(
+    runtime: JobRuntime,
+    code: CompatibilityWarningCode,
+    message: string,
+    feature: string,
+    behavior: CompatibilityWarning['behavior']
+  ): CompatibilityWarning {
+    const blocked = runtime.workflowCommandSafety.publicDataBlocked;
+    return this.warnings.add({
+      code,
+      message: blocked
+        ? 'Warning details were omitted because public job data is suppressed after a dynamic mask.'
+        : redactPublicTextWithinLimit(
+            message,
+            this.secrets,
+            4096,
+            runtime.masks
+          ),
+      feature: blocked
+        ? 'runtime'
+        : redactPublicTextWithinLimit(
+            feature,
+            this.secrets,
+            1024,
+            runtime.masks
+          ),
+      behavior,
+      job: runtime.baseId,
+      jobInstance: runtime.instanceId,
+      path: this.loaded.path,
+    });
+  }
+
+  private jobContinuesOnError(
+    job: WorkflowJob,
+    contexts: ExpressionContext,
+    jobId: string,
+    jobInstance?: string,
+    runtime?: JobRuntime
+  ): boolean {
+    try {
+      return conditionValue(
+        job['continue-on-error'],
+        contexts,
+        false,
+        this.secrets
+      );
+    } catch {
+      const message =
+        'Job continue-on-error could not be evaluated and was treated as false.';
+      if (runtime) {
+        this.runtimeJobWarning(
+          runtime,
+          'JOB_CONTINUE_ON_ERROR_INVALID',
+          message,
+          'continue-on-error',
+          'error'
+        );
+      } else {
+        this.warnings.add({
+          code: 'JOB_CONTINUE_ON_ERROR_INVALID',
+          message,
+          feature: 'continue-on-error',
+          behavior: 'error',
+          job: jobId,
+          ...(jobInstance ? { jobInstance } : {}),
+          path: this.loaded.path,
+        });
+      }
+      return false;
+    }
   }
 
   private jobWarnings(
@@ -2967,10 +3672,37 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     runtime: JobRuntime,
     stepId: string
   ): CompatibilityWarning[] {
-    return this.warnings.warnings.filter(
-      (warning) =>
-        warning.jobInstance === runtime.instanceId && warning.step === stepId
+    return this.dedupeWarnings(
+      this.runtimeStepWarnings.get(runtime.instanceId)?.get(stepId) ?? []
     );
+  }
+
+  private compositeStepWarnings(
+    runtime: JobRuntime,
+    stepId: string
+  ): CompatibilityWarning[] {
+    const warnings: CompatibilityWarning[] = [];
+    for (const [rawStepId, stepWarnings] of this.runtimeStepWarnings.get(
+      runtime.instanceId
+    ) ?? []) {
+      if (rawStepId === stepId || rawStepId.startsWith(`${stepId}/`)) {
+        warnings.push(...stepWarnings);
+      }
+    }
+    return this.dedupeWarnings(warnings);
+  }
+
+  private dedupeWarnings(
+    warnings: CompatibilityWarning[]
+  ): CompatibilityWarning[] {
+    return [
+      ...new Map(
+        warnings.map((warning) => [
+          `${warning.code}\0${warning.jobInstance ?? ''}\0${warning.step ?? ''}\0${warning.feature}`,
+          warning,
+        ])
+      ).values(),
+    ];
   }
 
   private mergeStepWarnings(
@@ -2989,7 +3721,63 @@ class WorkflowExecutor<TBindings extends CiBindings> {
   }
 
   private publicControlValue(value: string): string {
-    return redactMarkers(protectWithSecrets(value, this.secrets), this.secrets);
+    return redactPublicTextWithinLimit(value, this.secrets, 4096);
+  }
+
+  private publicRuntimeMessage(
+    runtime: JobRuntime,
+    value: string | undefined,
+    fallback: string,
+    maxBytes = 4096
+  ): string {
+    if (runtime.workflowCommandSafety.publicDataBlocked) {
+      return fallback;
+    }
+    return redactPublicTextWithinLimit(
+      value ?? fallback,
+      this.secrets,
+      maxBytes,
+      runtime.masks
+    );
+  }
+
+  private dynamicMaskRunnerFailure(
+    runtime: JobRuntime,
+    step: WorkflowStep,
+    stepId: string,
+    name: string,
+    contexts: ExpressionContext,
+    reservation?: RunnerOutputReservation
+  ): ExecutedStep | undefined {
+    if (!runtime.workflowCommandSafety.publicDataBlocked) {
+      return undefined;
+    }
+    reservation?.cancel();
+    const warning = this.stepWarning(
+      runtime,
+      stepId,
+      'DYNAMIC_MASK_RUNNER_BLOCKED',
+      'The step requires a new Sandbox runner, but a prior dynamic mask cannot be transferred safely between runners.',
+      'add-mask',
+      'error'
+    );
+    const continued = this.stepContinuesOnError(
+      runtime,
+      step,
+      stepId,
+      contexts
+    );
+    if (!continued) {
+      runtime.failed = true;
+    }
+    return syntheticStep(
+      stepId,
+      name,
+      'failure',
+      this.mergeStepWarnings(runtime, stepId, [warning]),
+      {},
+      continued ? 'success' : 'failure'
+    );
   }
 
   private workflowCommandSafetyFailure(
@@ -3005,11 +3793,11 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       return undefined;
     }
     runtime.workflowCommandSafety.publicDataBlocked = true;
-    const continued = conditionValue(
-      step['continue-on-error'],
-      contexts,
-      false,
-      this.secrets
+    const continued = this.stepContinuesOnError(
+      runtime,
+      step,
+      stepId,
+      contexts
     );
     if (!continued) {
       runtime.failed = true;
@@ -3059,11 +3847,11 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     streams: readonly string[]
   ): ExecutedStep {
     runtime.workflowCommandSafety.publicDataBlocked = true;
-    const continued = conditionValue(
-      step['continue-on-error'],
-      contexts,
-      false,
-      this.secrets
+    const continued = this.stepContinuesOnError(
+      runtime,
+      step,
+      stepId,
+      contexts
     );
     if (!continued) {
       runtime.failed = true;
@@ -3104,7 +3892,7 @@ class WorkflowExecutor<TBindings extends CiBindings> {
     action: string,
     inputs: Record<string, string>,
     supported: readonly string[],
-    code: string
+    code: CompatibilityWarningCode
   ): void {
     const allowed = new Set(supported);
     const unsupported = Object.keys(inputs).filter(
@@ -3125,9 +3913,19 @@ class WorkflowExecutor<TBindings extends CiBindings> {
 
   private hashFilesWarning(
     jobId: string,
-    stepId?: string,
-    jobInstance?: string
+    step?: { runtime: JobRuntime; stepId: string }
   ): void {
+    if (step) {
+      this.stepWarning(
+        step.runtime,
+        step.stepId,
+        'HASH_FILES_NOOP',
+        'hashFiles() currently returns an empty string because expressions run in the Worker, outside the Sandbox filesystem.',
+        'hashFiles',
+        'no-op'
+      );
+      return;
+    }
     this.warnings.add({
       code: 'HASH_FILES_NOOP',
       message:
@@ -3135,8 +3933,6 @@ class WorkflowExecutor<TBindings extends CiBindings> {
       feature: 'hashFiles',
       behavior: 'no-op',
       job: jobId,
-      ...(jobInstance ? { jobInstance } : {}),
-      ...(stepId ? { step: stepId } : {}),
       path: this.loaded.path,
     });
   }
@@ -3539,9 +4335,81 @@ exit 0
 `.trim();
 }
 
+function localActionMetadataIssues(
+  metadata: Record<string, unknown>,
+  actionPath: string
+): WorkflowValidationIssue[] {
+  const issues: WorkflowValidationIssue[] = [];
+  const add = (message: string, feature: string): void => {
+    issues.push({ message: `Local action ${actionPath}: ${message}`, feature });
+  };
+  const runs = metadata.runs;
+  if (!isRecord(runs)) {
+    add('runs must be a mapping', 'runs');
+    return issues;
+  }
+  if (typeof runs.using !== 'string' || runs.using.trim() === '') {
+    add('runs.using must be a non-empty string', 'runs.using');
+  }
+  for (const field of ['inputs', 'outputs'] as const) {
+    const definitions = metadata[field];
+    if (definitions === undefined) {
+      continue;
+    }
+    if (!isRecord(definitions)) {
+      add(`${field} must be a mapping`, field);
+      continue;
+    }
+    for (const [name, definition] of Object.entries(definitions)) {
+      if (!isRecord(definition)) {
+        add(`${field}.${name} must be a mapping`, `${field}.${name}`);
+      }
+    }
+  }
+  if (
+    typeof runs.using !== 'string' ||
+    runs.using.toLowerCase() !== 'composite'
+  ) {
+    return issues;
+  }
+  if (!Array.isArray(runs.steps)) {
+    add('runs.steps must be an array', 'runs.steps');
+    return issues;
+  }
+  for (const [index, step] of runs.steps.entries()) {
+    const feature = `runs.steps.${index}`;
+    if (!isRecord(step)) {
+      add(`${feature} must be a mapping`, feature);
+      continue;
+    }
+    if (hasConcurrentStepSyntax(step as WorkflowStep)) {
+      continue;
+    }
+    const hasRun = step.run !== undefined;
+    const hasUses = step.uses !== undefined;
+    if (hasRun === hasUses) {
+      add(`${feature} must define exactly one of run or uses`, feature);
+      continue;
+    }
+    if (
+      hasRun &&
+      typeof step.run !== 'string' &&
+      typeof step.run !== 'number' &&
+      typeof step.run !== 'boolean'
+    ) {
+      add(`${feature}.run must be a scalar`, `${feature}.run`);
+    }
+    if (hasUses && (typeof step.uses !== 'string' || step.uses.trim() === '')) {
+      add(`${feature}.uses must be a non-empty string`, `${feature}.uses`);
+    }
+  }
+  return issues;
+}
+
 function workflowResult(
   loaded: LoadedGitHubAction,
   event: Readonly<CiParams<CloudflareArtifacts>>,
+  workflowInstanceId: string,
   name: string,
   conclusion: 'success' | 'failure' | 'skipped',
   jobs: GitHubJobResult[],
@@ -3549,6 +4417,7 @@ function workflowResult(
   skippedReason?: string
 ): GitHubWorkflowRunResult {
   return {
+    workflowInstanceId,
     workflow: { name, path: loaded.path },
     event: {
       name: 'push',
@@ -3709,11 +4578,7 @@ function boundedPublicString(value: string, maxBytes = 1024): string {
 }
 
 function boundedPublicPrefix(value: string, maxBytes: number): string {
-  const candidate = value.length > maxBytes ? value.slice(0, maxBytes) : value;
-  const encoded = new TextEncoder().encode(candidate);
-  return encoded.byteLength <= maxBytes
-    ? candidate
-    : new TextDecoder().decode(encoded.slice(0, maxBytes));
+  return utf8Prefix(value, maxBytes);
 }
 
 function fitsUtf8Limit(value: string, maxBytes: number): boolean {
@@ -3724,10 +4589,7 @@ function boundedJobNameTemplate(
   value: WorkflowScalar | undefined,
   fallback: string
 ): string {
-  const template = scalarString(value, fallback);
-  return template.includes('${{')
-    ? template
-    : boundedPublicString(template, MAX_PUBLIC_JOB_NAME_BYTES);
+  return scalarString(value, fallback);
 }
 
 function boundedIdentifier(value: string, maxBytes: number): string {
@@ -3743,9 +4605,7 @@ function boundedIdentifier(value: string, maxBytes: number): string {
   }
   const suffix = `~${(left >>> 0).toString(16).padStart(8, '0')}${(right >>> 0).toString(16).padStart(8, '0')}`;
   const prefixBytes = maxBytes - suffix.length;
-  const prefix = new TextDecoder().decode(
-    new TextEncoder().encode(value.slice(0, prefixBytes)).slice(0, prefixBytes)
-  );
+  const prefix = utf8Prefix(value, prefixBytes);
   return `${prefix}${suffix}`;
 }
 
@@ -3788,9 +4648,9 @@ function aggregateJobResults(
   };
 }
 
-async function createSecretRuntime<TBindings extends CiBindings>(
+async function createSecretRuntime<TBindings extends object>(
   options: ImportGitHubActionOptions<TBindings>,
-  env: TBindings,
+  env: CiBindings & TBindings,
   instanceId: string,
   workflowPath: string
 ): Promise<SecretRuntime> {
@@ -3803,8 +4663,9 @@ async function createSecretRuntime<TBindings extends CiBindings>(
     ([name, binding]) => {
       const bindingName = String(binding);
       if (reservedSecretBindingName(bindingName)) {
-        throw new TypeError(
-          `Secret binding ${bindingName} conflicts with a protected runner environment variable`
+        throw new ActionsCompatConfigurationError(
+          `secrets.${name}`,
+          `${bindingName} conflicts with a protected runner environment variable`
         );
       }
       const value = env[bindingName];
@@ -3839,29 +4700,6 @@ function secretMarker(): string {
   return `__ACTIONS_COMPAT_SECRET_${hex}__`;
 }
 
-function reservedSecretBindingName(name: string): boolean {
-  const normalized = name.toUpperCase();
-  return (
-    normalized === 'PATH' ||
-    normalized === 'HOME' ||
-    normalized === 'TMPDIR' ||
-    normalized === 'NODE_OPTIONS' ||
-    normalized === 'BASH_ENV' ||
-    normalized === 'ENV' ||
-    normalized === 'SHELLOPTS' ||
-    normalized === 'BASHOPTS' ||
-    normalized === 'LD_PRELOAD' ||
-    normalized === 'LD_LIBRARY_PATH' ||
-    normalized === 'IFS' ||
-    normalized === 'CDPATH' ||
-    normalized === 'GLOBIGNORE' ||
-    normalized.startsWith('ACTIONS_COMPAT_') ||
-    normalized.startsWith('ARTIFACTS_') ||
-    normalized.startsWith('GITHUB_') ||
-    normalized.startsWith('RUNNER_')
-  );
-}
-
 function selectStepSecrets(
   secrets: SecretRuntime,
   values: readonly string[]
@@ -3882,7 +4720,7 @@ function interpolateProtected(
   value: unknown,
   contexts: ExpressionContext,
   secrets: SecretRuntime,
-  options: ExpressionEvaluationOptions = {}
+  options: InterpolationOptions = {}
 ): unknown {
   try {
     return interpolate(value, revealContexts(contexts, secrets), {
@@ -3900,7 +4738,7 @@ function interpolateStringProtected(
   value: string,
   contexts: ExpressionContext,
   secrets: SecretRuntime,
-  options: ExpressionEvaluationOptions = {}
+  options: InterpolationOptions = {}
 ): string {
   try {
     return interpolateString(value, revealContexts(contexts, secrets), {
@@ -3918,7 +4756,7 @@ function interpolateControl(
   value: unknown,
   contexts: ExpressionContext,
   secrets: SecretRuntime,
-  options: ExpressionEvaluationOptions = {}
+  options: InterpolationOptions = {}
 ): unknown {
   try {
     return interpolate(value, revealContexts(contexts, secrets), {
@@ -4055,18 +4893,26 @@ function environmentEntryBytes(name: string, value: string): number {
 function environmentLimitError(
   secrets: SecretRuntime
 ): GitHubWorkflowValidationError {
-  return new GitHubWorkflowValidationError(secrets.workflowPath, [
+  return new GitHubWorkflowValidationError(
+    secrets.workflowPath,
+    [
+      {
+        message: `Resolved workflow environment exceeds the ${MAX_STEP_ENVIRONMENT_BYTES}-byte safety limit`,
+      },
+    ],
     {
-      message: `Resolved workflow environment exceeds the ${MAX_STEP_ENVIRONMENT_BYTES}-byte safety limit`,
-    },
-  ]);
+      code: 'STEP_ENVIRONMENT_LIMIT_EXCEEDED',
+      phase: 'execute',
+      context: { feature: 'env' },
+    }
+  );
 }
 
 function interpolateProtectedPreservingOutputLimit(
   value: unknown,
   contexts: ExpressionContext,
   secrets: SecretRuntime,
-  options: ExpressionEvaluationOptions
+  options: InterpolationOptions
 ): unknown {
   try {
     return interpolate(value, revealContexts(contexts, secrets), {
@@ -4158,10 +5004,103 @@ function conditionValue(
 
 function throwExpressionError(error: unknown, secrets: SecretRuntime): never {
   const hasProtectedValues = Object.keys(secrets.markerToValue).length > 0;
-  const message = hasProtectedValues
-    ? 'Expression evaluation failed while protected values were in scope.'
-    : `Expression evaluation failed: ${error instanceof Error ? error.message : String(error)}`;
-  throw new GitHubWorkflowValidationError(secrets.workflowPath, [{ message }]);
+  const detail = hasProtectedValues
+    ? 'Details were omitted because protected values were in scope.'
+    : boundedPublicPrefix(
+        error instanceof Error ? error.message : String(error),
+        4096
+      );
+  const message = `Expression evaluation failed: ${detail}`;
+  throw new GitHubWorkflowValidationError(secrets.workflowPath, [{ message }], {
+    code: 'EXPRESSION_EVALUATION_FAILED',
+    phase: 'execute',
+    context: { feature: 'expression' },
+    cause: hasProtectedValues ? undefined : error,
+  });
+}
+
+function redactPublicTextWithinLimit(
+  value: string,
+  secrets: SecretRuntime,
+  maxBytes: number,
+  masks: readonly string[] = []
+): string {
+  const replacements = [
+    ...Object.keys(secrets.markerToBinding),
+    ...Object.values(secrets.markerToValue),
+    ...masks,
+  ];
+  let result = '';
+  let resultBytes = 0;
+  let offset = 0;
+  const appendPrefix = (part: string): boolean => {
+    const remaining = maxBytes - resultBytes;
+    if (remaining <= 0) {
+      return false;
+    }
+    const prefix = boundedPublicPrefix(part, remaining);
+    result += prefix;
+    resultBytes += utf8Bytes(prefix);
+    return prefix.length === part.length;
+  };
+
+  for (const [start, end] of overlappingValueRanges(value, replacements)) {
+    if (!appendPrefix(value.slice(offset, start))) {
+      return result;
+    }
+    if (resultBytes + 3 > maxBytes) {
+      return result;
+    }
+    result += '***';
+    resultBytes += 3;
+    offset = end;
+  }
+  appendPrefix(value.slice(offset));
+  return result;
+}
+
+function contextualizeValidationError(
+  error: unknown,
+  context: {
+    job?: string;
+    jobInstance?: string;
+    step?: string;
+    actionPath?: string;
+  },
+  overrides: {
+    phase?: 'plan' | 'execute';
+    feature?: string;
+  } = {}
+): unknown {
+  if (!(error instanceof GitHubWorkflowValidationError)) {
+    return error;
+  }
+  const mergedContext = {
+    ...context,
+    ...error.context,
+    ...(overrides.feature ? { feature: overrides.feature } : {}),
+  };
+  return new GitHubWorkflowValidationError(
+    error.path,
+    error.issues.map((issue) => ({
+      ...context,
+      ...issue,
+      ...(overrides.feature ? { feature: overrides.feature } : {}),
+    })),
+    {
+      code: error.code,
+      phase: overrides.phase ?? error.phase,
+      context: mergedContext,
+      cause: error.cause,
+    }
+  );
+}
+
+function isWorkflowResourceError(error: unknown): boolean {
+  return (
+    error instanceof GitHubWorkflowValidationError &&
+    error.code === 'WORKFLOW_RESOURCE_LIMIT'
+  );
 }
 
 function unwrapExpression(value: string): string {
@@ -4210,9 +5149,20 @@ function runnerConfig(
   };
 }
 
-function nextRunnerName(runtime: JobRuntime, stepId: string): string {
+function nextRunnerName(
+  runtime: JobRuntime,
+  stepId: string,
+  secrets: SecretRuntime
+): string {
   runtime.runnerCounter.value += 1;
-  const raw = `actions-compat:${runtime.instanceId}:${runtime.runnerCounter.value}:${stepId}`;
+  const raw = runtime.workflowCommandSafety.publicDataBlocked
+    ? `actions-compat:${runtime.runnerCounter.value}-${stepId.endsWith('-metadata') ? 'metadata' : 'step'}`
+    : redactPublicTextWithinLimit(
+        `actions-compat:${runtime.instanceId}:${runtime.runnerCounter.value}:${stepId}`,
+        secrets,
+        120,
+        runtime.masks
+      );
   return raw.replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 120);
 }
 
@@ -4329,12 +5279,6 @@ function shellEscape(value: string): string {
     return `"${value}"`;
   }
   return value.split("'").map(shellEscape).join("\\'");
-}
-
-function containsHashFiles(value: unknown): boolean {
-  return JSON.stringify(value ?? '')
-    .toLowerCase()
-    .includes('hashfiles(');
 }
 
 function hasConcurrentStepSyntax(step: unknown): boolean {
@@ -4454,12 +5398,20 @@ function protectWithSecrets(value: string, secrets: SecretRuntime): string {
     MAX_PROTECTED_VALUE_BYTES
   );
   if (protectedValue === undefined) {
-    throw new GitHubWorkflowValidationError(secrets.workflowPath, [
+    throw new GitHubWorkflowValidationError(
+      secrets.workflowPath,
+      [
+        {
+          message:
+            'A protected value exceeded the 2 MiB internal representation limit.',
+        },
+      ],
       {
-        message:
-          'A protected value exceeded the 2 MiB internal representation limit.',
-      },
-    ]);
+        code: 'PROTECTED_VALUE_LIMIT_EXCEEDED',
+        phase: 'execute',
+        context: { feature: 'secrets' },
+      }
+    );
   }
   return protectedValue;
 }
@@ -4645,6 +5597,33 @@ function appendJoinedTail(
   );
 }
 
+function executionPolicyWarnings(
+  warnings: CompatibilityWarning[],
+  unsupported: 'warn' | 'error'
+): CompatibilityWarning[] {
+  return warnings.map((warning) => {
+    if (
+      warning.code === 'REUSABLE_WORKFLOW_NOOP' ||
+      warning.code === 'REUSABLE_WORKFLOW_SKIPPED'
+    ) {
+      return {
+        ...warning,
+        code: 'REUSABLE_WORKFLOW_SKIPPED',
+        behavior: unsupported === 'error' ? 'error' : 'skipped',
+      };
+    }
+    if (
+      unsupported === 'error' &&
+      (warning.code === 'JOB_CONTAINER_NOOP' ||
+        warning.code === 'JOB_SERVICES_NOOP' ||
+        warning.code === 'JOB_SNAPSHOT_NOOP')
+    ) {
+      return { ...warning, behavior: 'error' };
+    }
+    return warning;
+  });
+}
+
 function appendWithinLimit(
   current: string,
   addition: string,
@@ -4681,6 +5660,10 @@ function decodeBase64(value: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function setDataProperty<T>(

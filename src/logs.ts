@@ -2,6 +2,7 @@ import {
   mergeWorkflowCommandMasks,
   WorkflowCommandMaskScanner,
 } from './workflow-commands';
+import { decodeUtf8Tail } from './text';
 
 type CiRunnerLogs = {
   stdout: string | ReadableStream<Uint8Array>;
@@ -100,7 +101,7 @@ async function materializeLog(
 
   const scan = scanner.finish();
   return {
-    value: new TextDecoder().decode(tail),
+    value: decodeUtf8Tail(tail, retainBytes),
     truncated: totalBytes > retainBytes,
     ...scan,
   };
@@ -126,8 +127,7 @@ function decodeTail(
   maxBytes: number
 ): { value: string; truncated: boolean } {
   const truncated = bytes.byteLength > maxBytes;
-  const tail = truncated ? bytes.slice(bytes.byteLength - maxBytes) : bytes;
-  return { value: new TextDecoder().decode(tail), truncated };
+  return { value: decodeUtf8Tail(bytes, maxBytes), truncated };
 }
 
 export function retainLogTail(value: string, maxBytes: number): string {

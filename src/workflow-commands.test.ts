@@ -20,6 +20,27 @@ describe('parseWorkflowCommands', () => {
     expect(parsed.stdout).toBe('::add-mask::***\n***\n***');
   });
 
+  it('redacts the union of transitively overlapping masks', () => {
+    const parsed = parseWorkflowCommands(
+      [
+        '::add-mask::prefixAB',
+        '::add-mask::BASECRETLONG',
+        '::add-mask::LONGTAIL',
+        'prefixABASECRETLONGTAIL',
+        '::warning::prefixABASECRETLONGTAIL',
+      ].join('\n')
+    );
+
+    expect(parsed.stdout.split('\n').slice(-2)).toEqual([
+      '***',
+      '::warning::***',
+    ]);
+    expect(parsed.annotations).toEqual([
+      expect.objectContaining({ message: '***' }),
+    ]);
+    expect(JSON.stringify(parsed.stdout)).not.toContain('ASECRETLONGTAIL');
+  });
+
   it('conservatively collects add-mask commands while commands are stopped', () => {
     const parsed = parseWorkflowCommands(
       [

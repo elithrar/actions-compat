@@ -14,6 +14,8 @@
   "files": [
     "src",
     "!src/**/*.test.ts",
+    "!src/**/*.d.ts",
+    "dist/generate",
     "examples",
     "README.md",
     "LICENSE",
@@ -27,16 +29,27 @@
     "./worker": {
       "types": "./src/worker.ts",
       "import": "./src/worker.ts"
+    },
+    "./generate": {
+      "types": "./dist/generate/index.d.cts",
+      "import": "./dist/generate/index.cjs",
+      "require": "./dist/generate/index.cjs"
     }
   },
   "scripts": {
-    "build": "tsc --noEmit",
+    "build": "pnpm typecheck && pnpm build:generator",
+    "build:generator": "node scripts/build-generator.mjs",
+    "examples:check": "pnpm build:generator && node scripts/check-examples.mjs",
+    "api:check": "pnpm build:generator && node scripts/check-api-snapshot.mjs && tsc6 --noEmit -p tsconfig.public-api.json && tsc --noEmit -p tsconfig.public-api.json",
+    "api:update": "pnpm build:generator && node scripts/check-api-snapshot.mjs --update",
+    "package:check": "node scripts/check-package.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "pnpm build:generator && node scripts/check-examples.mjs && vitest run",
     "lint": "oxlint .",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
-    "check": "pnpm test && pnpm typecheck && pnpm lint && pnpm format:check",
+    "check": "pnpm test && pnpm typecheck && pnpm api:check && pnpm lint && pnpm format:check && pnpm package:check",
+    "prepack": "pnpm build:generator",
     "prepublishOnly": "pnpm check"
   },
   "dependencies": {
@@ -50,8 +63,12 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20260810.1",
+    "@typescript/typescript6": "6.0.2",
+    "esbuild": "0.28.1",
     "oxfmt": "0.63.0",
     "oxlint": "1.78.0",
+    "rollup": "4.62.4",
+    "rollup-plugin-dts": "6.5.1",
     "typescript": "7.0.2",
     "vitest": "4.1.10",
     "wrangler": "4.120.0"

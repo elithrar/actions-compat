@@ -20,10 +20,10 @@ pnpm add actions-compat
 Export the Sandbox durable object and define the Workflow class:
 
 ```ts
-import { importGitHubAction } from 'actions-compat';
+import { importGitHubWorkflow } from 'actions-compat';
 
 export { CiSandbox } from 'actions-compat/worker';
-export class CI extends importGitHubAction('.github/workflows/actions.yml') {}
+export class CI extends importGitHubWorkflow('.github/workflows/actions.yml') {}
 ```
 
 The workflow path is relative to the pushed repository. It is not read while the
@@ -104,11 +104,103 @@ All runners created by `actions-compat`, including workflow loading and changed
 path checks, set the Cloudflare Workflow retry limit to `0`. A failed command is
 not automatically run again.
 
+## Review a workflow
+
+Use the Node-safe `actions-compat/generate` entry point to review a workflow
+before importing or migrating it. `reviewGitHubWorkflow()` separates emulated
+behavior, no-ops, skips, errors, and features that can only be decided after the
+repository is loaded:
+
+```ts
+import { readFile } from 'node:fs/promises';
+import { reviewGitHubWorkflow } from 'actions-compat/generate';
+
+const path = '.github/workflows/actions.yml';
+const source = await readFile(path, 'utf8');
+const report = reviewGitHubWorkflow({ source, path }, { unsupported: 'error' });
+
+console.log(report.status);
+console.table(report.findings);
+
+if (report.status === 'blocked') {
+  process.exitCode = 1;
+}
+```
+
+`unsupported: 'error'` promotes statically known execution-bearing
+incompatibilities to errors. Omit it when emulation warnings are acceptable.
+Every finding has a stable code, behavior, severity, recommendation, and source
+location where available. Both review and generation also accept a
+`ParsedGitHubWorkflow` when the caller already has one.
+
+## Generate a TypeScript workflow
+
+`generateWorkflow()` produces an editable TypeScript definition and the same
+compatibility report. Check the report before writing the generated file:
+
+```ts
+import { readFile, writeFile } from 'node:fs/promises';
+import { generateWorkflow } from 'actions-compat/generate';
+
+const path = '.github/workflows/actions.yml';
+const source = await readFile(path, 'utf8');
+const generated = generateWorkflow(
+  { source, path },
+  { exportName: 'workflow', unsupported: 'error' }
+);
+
+if (generated.report.status === 'blocked') {
+  console.table(
+    generated.report.findings.filter(({ severity }) => severity === 'error')
+  );
+  process.exitCode = 1;
+} else {
+  await writeFile('src/ci.generated.ts', generated.code);
+}
+```
+
+Use the generated definition in the Worker:
+
+```ts
+import { defineGitHubWorkflow } from 'actions-compat';
+import { workflow } from './ci.generated';
+
+export { CiSandbox } from 'actions-compat/worker';
+export class CI extends defineGitHubWorkflow(workflow) {}
+```
+
+This removes the checked-in YAML dependency and the Sandbox runner used to load
+it at runtime. It keeps the `actions-compat` executor and its documented
+semantics. It does not claim to lower matrices, expressions, outputs, or
+composite actions into native `@cloudflare/ci` primitives. Re-run the generator
+when the source workflow changes.
+
+Generation takes workflow source or a parsed model rather than the class
+returned by `importGitHubWorkflow()`. That class only retains the repository
+path; its YAML is loaded later from the pushed commit at runtime.
+
+`parseGitHubWorkflow()` and `importGitHubWorkflow()` are the canonical runtime
+names. The older `parseGitHubAction()` and `importGitHubAction()` names remain as
+deprecated aliases.
+
+For package API changes, `pnpm api:check` compares rolled-up declarations for
+the root, worker, and generator entry points with checked-in baselines, then
+compiles a consumer fixture through the published export map with TypeScript 6
+and 7. It covers canonical and deprecated names, typed warning and error codes,
+generator imports, worker types, and binding-name checking. Review the
+declaration diff before accepting an API change, then run `pnpm api:update` to
+update the baseline intentionally. `pnpm package:check` packs the package and
+verifies ESM, CommonJS, clean Node TypeScript consumers, worker types, and the
+licenses for bundled third-party code. The full `pnpm check` gate runs both
+checks.
+
 ## Compatibility
 
-Warnings have a stable `code`, `feature`, and `behavior`, plus workflow, base
-job, concrete matrix `jobInstance`, step, and path fields where applicable. The
-default logger writes each warning as one JSON object.
+Warnings have a stable, exported `code`, plus `feature`, `behavior`, workflow,
+base job, concrete matrix `jobInstance`, step, and path fields where applicable.
+They remain available in the structured result. The default logger emits one
+bounded `github_workflow_run_finished` object after each invocation rather than
+one line per warning.
 
 | Category     | Current behavior                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -283,6 +375,7 @@ A successful or skipped logical run resolves with:
 type ExecutionResult = {
   conclusion: 'success';
   result: {
+    workflowInstanceId: string;
     workflow: { name: string; path: string };
     event: {
       name: 'push';
@@ -316,6 +409,15 @@ if (error instanceof GitHubWorkflowRunError) {
 }
 ```
 
+Errors from import, definition, review, generation, and workflow execution
+extend `ActionsCompatError` and include stable `code`, `phase`, and `context`
+fields. `GitHubWorkflowValidationError.issues` retains bounded structured
+diagnostics, including line and column when available. Invalid static import
+options throw `ActionsCompatConfigurationError` before a Sandbox runner starts.
+Error messages are separately bounded for safe platform logs. The low-level
+expression utilities retain native syntax and type errors;
+`ExpressionOutputLimitError` identifies interpolation output limits.
+
 The outer `conclusion: 'success'` means the Cloudflare provider workflow
 completed and returned a logical result. Logical failure is represented by the
 thrown error rather than `{ conclusion: 'failure' }`.
@@ -323,14 +425,13 @@ thrown error rather than `{ conclusion: 'failure' }`.
 ## Options and secrets
 
 ```ts
-import { importGitHubAction } from 'actions-compat';
-import type { CiBindings } from 'actions-compat/worker';
+import { importGitHubWorkflow } from 'actions-compat';
 
-type Bindings = CiBindings & {
+type Bindings = {
   PACKAGE_TOKEN: string;
 };
 
-export class CI extends importGitHubAction<Bindings>(
+export class CI extends importGitHubWorkflow<Bindings>(
   '.github/workflows/actions.yml',
   {
     name: 'Repository CI',
@@ -349,7 +450,11 @@ export class CI extends importGitHubAction<Bindings>(
   or non-string mapped binding becomes an empty context value and records a
   warning. Bindings whose names collide with runner controls such as `PATH`,
   `NODE_OPTIONS`, `ARTIFACTS_*`, or `ACTIONS_COMPAT_*` are rejected.
-- `logger` receives each structured compatibility warning.
+- `logger: false` disables library logging. A custom logger can provide an async
+  `log(event)` sink. Logging runs once in a no-retry Workflow step, and a logger
+  failure cannot change the workflow result. The reporting step has a one-minute
+  total timeout. The deprecated `warn(warning)` callback is delivered at run
+  completion and capped at 100 warnings.
 - `maxLogBytes` limits the retained tail of each command runner log stream and
   the proportional command-file capture budget. It must be a safe integer from
   1,024 bytes through 1 MiB. A stream exceeding the value fails closed as
@@ -367,8 +472,11 @@ stderr, and the command-file envelope before `@cloudflare/ci` persists the
 runner result. Worker-side redaction then protects the returned outputs,
 summaries, annotations, names, and warnings. It also honors `::add-mask::`,
 including masks emitted before the public log window. Because a dynamic mask
-cannot itself be persisted safely for the next Sandbox, registering one
-suppresses public data for the rest of that job.
+cannot itself be persisted safely for the next Sandbox, registering one blocks
+later runner-backed steps in that job with `DYNAMIC_MASK_RUNNER_BLOCKED`.
+Worker-only evaluation and adapters can continue, but their public data remains
+suppressed. `continue-on-error` can allow the job to proceed after a blocked
+step.
 
 Mask registration is bounded to 256 distinct values, 256 KiB of mask text, and
 64 KiB per command line. Exceeding a bound or using an invalid stop-command
@@ -388,14 +496,28 @@ The basic deployment requires the `R2_ACCESS_KEY_ID` and
 only needed by custom `@cloudflare/ci` runners that request Cloudflare deploy
 credentials; `actions-compat` does not request it. Workflow secrets such as
 `PACKAGE_TOKEN` are separate bindings and are injected only when mapped in
-`importGitHubAction`.
+`importGitHubWorkflow`.
 
 ## Examples
+
+See the [examples catalog](./examples) for runnable workflows and intentional
+compatibility-review fixtures adapted from GitHub's documentation, Cloudflare's
+Workers SDK, Zod, and Execa. From a source checkout, run
+`pnpm examples:check` to parse, review, and generate TypeScript from every
+shipped workflow.
 
 - [`examples/basic`](./examples/basic) contains a small `actions.yml`, Worker,
   Dockerfile, and direct Artifacts trigger configuration.
 - [`examples/matrix-needs`](./examples/matrix-needs) shows a matrix, `needs`, job
   and step outputs, conditions, and a local composite action.
+- [`examples/github-docs-node`](./examples/github-docs-node) is the conventional
+  Node.js test matrix from GitHub's documentation.
+- [`examples/github-docs-services`](./examples/github-docs-services) shows how
+  strict review reports unsupported PostgreSQL services before execution.
+- [`examples/workers-sdk-paths-filter`](./examples/workers-sdk-paths-filter),
+  [`examples/zod-typescript-matrix`](./examples/zod-typescript-matrix), and
+  [`examples/execa-review`](./examples/execa-review) provide reduced real-world
+  workflows with source and license attribution.
 
 ## License
 

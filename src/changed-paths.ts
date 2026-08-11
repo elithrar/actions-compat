@@ -1,10 +1,7 @@
-import type {
-  CiParams,
-  CiRunnerResult,
-  CloudflareArtifacts,
-} from '@cloudflare/ci';
+import type { CiParams, CloudflareArtifacts } from '@cloudflare/ci';
 import { materializedLogBytes, type ReserveRunnerOutput } from './budgets';
 import { materializeRunnerLogs } from './logs';
+import type { CiRunnerParent } from './runner-parent';
 
 const CHANGED_PATHS_MARKER = '__ACTIONS_COMPAT_CHANGED_PATHS_V1__';
 const MAX_CHANGED_PATH_PAYLOAD_BYTES = 1024 * 1024;
@@ -63,7 +60,7 @@ export function readPushedCommitRange(
 }
 
 export async function findChangedPaths(
-  parent: CiRunnerResult,
+  parent: CiRunnerParent,
   event: Readonly<CiParams<CloudflareArtifacts>>,
   snapshotRetentionSeconds?: number,
   pushedCommitRange?: Readonly<PushedCommitRange>,
@@ -124,9 +121,13 @@ export async function findChangedPaths(
         : materializedLogBytes(logs)
     );
     return parseChangedPaths(logs.stdout);
-  } catch (error) {
+  } catch {
     reservation?.release(CHANGED_PATH_RUNNER_OUTPUT_BYTES);
-    throw error;
+    return {
+      paths: null,
+      error:
+        'The changed-path runner failed before a bounded diff was available.',
+    };
   }
 }
 

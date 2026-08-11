@@ -767,7 +767,7 @@ describe('executeGitHubAction', () => {
             steps: [
               {
                 id: 'guarded',
-                if: "${{ hashFiles('package-lock.json') != '' }}",
+                if: "hashFiles ('**') != ''",
                 run: 'echo should-not-run',
               },
             ],
@@ -798,7 +798,7 @@ describe('executeGitHubAction', () => {
             steps: [
               {
                 id: 'hashed',
-                run: `echo "\${{ hashFiles('package-lock.json') }}"`,
+                run: `echo "\${{ hashFiles ('**') }}"`,
               },
             ],
           },
@@ -809,6 +809,35 @@ describe('executeGitHubAction', () => {
 
     expect(originalScript(harness.calls[0]!)).toBe('echo ""');
     expect(result.jobs[0]?.steps[0]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'HASH_FILES_NOOP' }),
+      ])
+    );
+  });
+
+  it('does not warn about function-like hashFiles text outside an expression', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Literal hashFiles text',
+        on: 'push',
+        jobs: {
+          build: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'literal',
+                run: `echo "hashFiles ('**') is documentation"`,
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[0]?.warnings).not.toEqual(
       expect.arrayContaining([
         expect.objectContaining({ code: 'HASH_FILES_NOOP' }),
       ])
@@ -944,6 +973,58 @@ describe('executeGitHubAction', () => {
     });
     expect(JSON.parse(JSON.stringify(result))).toEqual(result);
   });
+
+  it.each([
+    [false, 'failure'],
+    [true, 'success'],
+  ] as const)(
+    'keeps a result when job-output evaluation fails (continue-on-error: %s)',
+    async (continueOnError, conclusion) => {
+      const harness = createRunnerHarness();
+      const result = await runWorkflow(
+        {
+          name: 'Job output evaluation',
+          on: 'push',
+          jobs: {
+            broken: {
+              'runs-on': 'ubuntu-latest',
+              'continue-on-error': continueOnError,
+              outputs: { value: "${{ fromJSON('not-json') }}" },
+              steps: [{ run: 'true' }],
+            },
+            independent: {
+              'runs-on': 'ubuntu-latest',
+              steps: [{ run: 'true' }],
+            },
+          },
+        },
+        harness.runner
+      );
+
+      expect(harness.calls).toHaveLength(2);
+      expect(result.conclusion).toBe(conclusion);
+      expect(result.jobs).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            baseId: 'broken',
+            conclusion,
+            outputs: {},
+            warnings: [
+              expect.objectContaining({
+                code: 'JOB_OUTPUT_EVALUATION_FAILED',
+                feature: 'job.outputs',
+                behavior: 'error',
+              }),
+            ],
+          }),
+          expect.objectContaining({
+            baseId: 'independent',
+            conclusion: 'success',
+          }),
+        ])
+      );
+    }
+  );
 
   it('preserves prototype-named environment and output properties', async () => {
     const prototypeRecord = (value: string) =>
@@ -1155,7 +1236,7 @@ describe('executeGitHubAction', () => {
     const harness = createRunnerHarness();
     const blob = 'x'.repeat(900_000);
 
-    const error = await runWorkflow(
+    const result = await runWorkflow(
       {
         name: 'Bounded run interpolation',
         on: 'push',
@@ -1177,15 +1258,20 @@ describe('executeGitHubAction', () => {
         },
       },
       harness.runner
-    ).then(
-      () => undefined,
-      (reason: unknown) => reason
     );
 
-    expect(error).toBeInstanceOf(GitHubWorkflowValidationError);
-    expect(String(error)).toContain(
-      'Expression result exceeded its output limit'
-    );
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'failure',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({
+          code: 'STEP_EXECUTION_ERROR',
+          message: expect.stringContaining(
+            'Expression result exceeded its output limit'
+          ),
+        }),
+      ]),
+    });
     expect(harness.calls).toHaveLength(0);
   });
 
@@ -1390,7 +1476,11 @@ describe('executeGitHubAction', () => {
       harness.runner,
       {
         secrets: { TOKEN: 'API_SECRET' },
-        logger: { warn: (warning) => logged.push(warning) },
+        logger: {
+          warn: (warning) => {
+            logged.push(warning);
+          },
+        },
       },
       { API_SECRET: secret } as TestBindings
     );
@@ -1660,7 +1750,7 @@ describe('executeGitHubAction', () => {
     expect(result.jobs[0]?.conclusion).toBe('success');
   });
 
-  it('rejects oversized local-action step identifiers before execution', async () => {
+  it('returns a contextual step failure for oversized local-action step identifiers', async () => {
     const metadata = encode(
       [
         'name: Oversized local step identifier',
@@ -1678,7 +1768,7 @@ describe('executeGitHubAction', () => {
         : {}
     );
 
-    const error = await runWorkflow(
+    const result = await runWorkflow(
       {
         name: 'Local action identifier bound',
         on: 'push',
@@ -1690,13 +1780,25 @@ describe('executeGitHubAction', () => {
         },
       },
       harness.runner
-    ).then(
-      () => undefined,
-      (reason: unknown) => reason
     );
 
-    expect(error).toBeInstanceOf(GitHubWorkflowValidationError);
-    expect(String(error)).toContain('step identifier exceeding the 512-byte');
+    expect(result.jobs[0]).toMatchObject({
+      conclusion: 'failure',
+      steps: [
+        {
+          outcome: 'failure',
+          conclusion: 'failure',
+          warnings: expect.arrayContaining([
+            expect.objectContaining({
+              code: 'LOCAL_ACTION_METADATA_INVALID',
+              message: expect.stringContaining(
+                'step identifier exceeding the 512-byte'
+              ),
+            }),
+          ]),
+        },
+      ],
+    });
     expect(harness.calls).toHaveLength(1);
   });
 
@@ -1877,30 +1979,30 @@ describe('executeGitHubAction', () => {
         : {}
     );
 
-    let thrown: unknown;
-    try {
-      await runWorkflow(
-        {
-          name: 'Composite default secret boundary',
-          on: 'push',
-          jobs: {
-            test: {
-              'runs-on': 'ubuntu-latest',
-              steps: [{ uses: './.github/actions/local' }],
-            },
+    const result = await runWorkflow(
+      {
+        name: 'Composite default secret boundary',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [{ uses: './.github/actions/local' }],
           },
         },
-        harness.runner,
-        { secrets: { API_TOKEN: 'API_SECRET' } },
-        { API_SECRET: secret } as TestBindings
-      );
-    } catch (error) {
-      thrown = error;
-    }
+      },
+      harness.runner,
+      { secrets: { API_TOKEN: 'API_SECRET' } },
+      { API_SECRET: secret } as TestBindings
+    );
 
-    expect(thrown).toBeInstanceOf(Error);
-    expect(String(thrown)).not.toContain(secret);
-    expect(JSON.stringify(thrown)).not.toContain(secret);
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'failure',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({ code: 'STEP_EXECUTION_ERROR' }),
+      ]),
+    });
+    expect(JSON.stringify(result)).not.toContain(secret);
     expect(harness.calls.every((call) => !call.options.secrets)).toBe(true);
   });
 
@@ -1996,7 +2098,7 @@ describe('executeGitHubAction', () => {
         : {}
     );
 
-    const error = await runWorkflow(
+    const result = await runWorkflow(
       {
         name: 'Invalid local action',
         on: 'push',
@@ -2016,19 +2118,67 @@ describe('executeGitHubAction', () => {
       harness.runner,
       { secrets: { TOKEN: 'API_SECRET' } },
       { API_SECRET: secret } as TestBindings
-    ).then(
-      () => undefined,
-      (reason: unknown) => reason
+    );
+    expect(result.jobs[0]?.steps[1]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'failure',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({ code: 'LOCAL_ACTION_METADATA_INVALID' }),
+      ]),
+    });
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(secret);
+  });
+
+  it('retains bounded multi-issue local-action metadata diagnostics', async () => {
+    const invalidMetadata = encode(
+      [
+        'name: First',
+        'name: Second',
+        'inputs:',
+        '  token: {}',
+        '  token: {}',
+        'runs:',
+        '  using: composite',
+        '  steps: []',
+      ].join('\n')
+    );
+    const harness = createRunnerHarness((call) =>
+      call.options.name.endsWith(':local-metadata')
+        ? { stdout: `${LOCAL_ACTION_MARKER}ok:${invalidMetadata}` }
+        : {}
     );
 
-    if (!(error instanceof GitHubWorkflowValidationError)) {
-      throw new Error('Expected local action validation to fail');
-    }
-    const serialized = JSON.stringify({
-      message: error.message,
-      issues: error.issues,
+    const result = await runWorkflow(
+      {
+        name: 'Invalid local action diagnostics',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'local',
+                uses: './.github/actions/local',
+                'continue-on-error': true,
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    const step = result.jobs[0]?.steps[0];
+    expect(step).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'success',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({ code: 'LOCAL_ACTION_METADATA_INVALID' }),
+      ]),
     });
-    expect(serialized).not.toContain(secret);
+    expect(step?.stderr.match(/Map keys must be unique/g)).toHaveLength(2);
+    expect(step?.stderr).toMatch(/test\.yml:\d+:\d+/);
   });
 
   it('reports known GitHub service actions and unknown remote actions as no-ops', async () => {
@@ -2749,13 +2899,49 @@ describe('executeGitHubAction', () => {
       conclusion: 'failure',
       warnings: [
         expect.objectContaining({
-          code: 'JOB_RUNTIME_FEATURE_UNSUPPORTED',
+          code: 'JOB_SNAPSHOT_NOOP',
           feature: 'snapshot',
           behavior: 'error',
         }),
       ],
     });
   });
+
+  it.each([
+    ['warn', 'skipped', 'success'],
+    ['error', 'error', 'failure'],
+  ] as const)(
+    'emits one policy-aware reusable-workflow warning in %s mode',
+    async (unsupported, behavior, conclusion) => {
+      const harness = createRunnerHarness();
+      const result = await runWorkflow(
+        {
+          name: 'Reusable workflow',
+          on: 'push',
+          jobs: {
+            delegated: {
+              uses: 'owner/repository/.github/workflows/reusable.yml@main',
+            },
+          },
+        },
+        harness.runner,
+        { unsupported }
+      );
+
+      expect(harness.calls).toHaveLength(0);
+      expect(result.conclusion).toBe(conclusion);
+      expect(
+        result.warnings.filter(
+          (warning) => warning.code === 'REUSABLE_WORKFLOW_SKIPPED'
+        )
+      ).toEqual([
+        expect.objectContaining({
+          behavior,
+          job: 'delegated',
+        }),
+      ]);
+    }
+  );
 
   it('honors job continue-on-error for strict runner failures', async () => {
     const harness = createRunnerHarness();
@@ -2787,6 +2973,45 @@ describe('executeGitHubAction', () => {
         }),
       ],
     });
+  });
+
+  it('treats invalid job continue-on-error as false on strict short-circuits', async () => {
+    const harness = createRunnerHarness();
+    const invalid = "${{ fromJSON('not-json') }}";
+
+    const result = await runWorkflow(
+      {
+        name: 'Invalid strict continuation',
+        on: 'push',
+        jobs: {
+          delegated: {
+            uses: 'owner/repository/.github/workflows/reusable.yml@main',
+            'continue-on-error': invalid,
+          },
+          windows: {
+            'runs-on': 'windows-latest',
+            'continue-on-error': invalid,
+            steps: [{ run: 'true' }],
+          },
+        },
+      },
+      harness.runner,
+      { unsupported: 'error' }
+    );
+
+    expect(harness.calls).toHaveLength(0);
+    expect(result.conclusion).toBe('failure');
+    for (const job of result.jobs) {
+      expect(job.conclusion).toBe('failure');
+      expect(job.warnings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'JOB_CONTINUE_ON_ERROR_INVALID',
+            behavior: 'error',
+          }),
+        ])
+      );
+    }
   });
 
   it('keeps secret markers internal and redacts runner data and add-mask values', async () => {
@@ -2941,6 +3166,79 @@ describe('executeGitHubAction', () => {
     expect(harness.calls[0]?.options.secrets).toBeUndefined();
   });
 
+  it('redacts configured secrets before bounding public names and warnings', async () => {
+    const secret = `private-${'Z'.repeat(5000)}-finish`;
+    const prefix = 'x'.repeat(4090);
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: `${prefix}${secret}`,
+        on: 'push',
+        jobs: {
+          test: {
+            name: `${prefix}${secret}`,
+            'runs-on': secret,
+            steps: [{ name: `${prefix}${secret}`, run: 'echo ok' }],
+          },
+        },
+      },
+      harness.runner,
+      { secrets: { TOKEN: 'API_SECRET' } },
+      { API_SECRET: secret } as TestBindings
+    );
+
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain('Z'.repeat(32));
+    expect(result.workflow.name).toBe(`${prefix}***`);
+    expect(result.jobs[0]?.name).toBe(`${prefix}***`);
+    expect(result.jobs[0]?.steps[0]?.name).toBe(`${prefix}***`);
+    expect(result.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'RUNNER_OS_EMULATED',
+          message: expect.stringContaining('***'),
+        }),
+      ])
+    );
+  });
+
+  it('redacts the full union of overlapping secrets from public data', async () => {
+    const overlappingValue = 'prefixABASECRETLONG';
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: overlappingValue,
+        on: 'push',
+        jobs: {
+          test: {
+            name: overlappingValue,
+            'runs-on': 'ubuntu-latest',
+            steps: [{ name: overlappingValue, run: 'echo ok' }],
+          },
+        },
+      },
+      harness.runner,
+      {
+        secrets: {
+          FIRST: 'API_SECRET',
+          SECOND: 'UNUSED_SECRET',
+        },
+      },
+      {
+        API_SECRET: 'prefixAB',
+        UNUSED_SECRET: 'BASECRETLONG',
+      } as TestBindings
+    );
+
+    expect(result.workflow.name).toBe('***');
+    expect(result.jobs[0]?.name).toBe('***');
+    expect(result.jobs[0]?.steps[0]?.name).toBe('***');
+    expect(JSON.stringify(result)).not.toContain('ASECRETLONG');
+  });
+
   it('evaluates secret-backed step environment in conditions without exposing it', async () => {
     const harness = createRunnerHarness();
     const result = await runWorkflow(
@@ -3035,14 +3333,264 @@ describe('executeGitHubAction', () => {
 
     expect(caught).toBeInstanceOf(GitHubWorkflowValidationError);
     const validation = caught as GitHubWorkflowValidationError;
+    expect(validation.message).toContain('Expression evaluation failed:');
     expect(validation.message).toContain(
-      'Expression evaluation failed while protected values were in scope.'
+      'Details were omitted because protected values were in scope.'
     );
+    expect(validation.context).toMatchObject({
+      job: 'test',
+      feature: 'jobs.test.if',
+    });
+    expect(validation.phase).toBe('plan');
+    expect(validation.issues[0]).toMatchObject({ job: 'test' });
     expect(validation).not.toHaveProperty('cause');
     expect(
       `${validation.message}\n${JSON.stringify(validation)}`
     ).not.toContain(secret);
     expect(harness.calls).toHaveLength(0);
+  });
+
+  it('omits expression diagnostics whenever protected values are in scope', async () => {
+    const harness = createRunnerHarness();
+    let caught: unknown;
+
+    try {
+      await runWorkflow(
+        {
+          name: 'Unrelated protected expression failure',
+          on: 'push',
+          jobs: {
+            test: {
+              if: "${{ fromJSON('not-json') }}",
+              'runs-on': 'ubuntu-latest',
+              steps: [{ run: 'true' }],
+            },
+          },
+        },
+        harness.runner,
+        { secrets: { UNUSED: 'API_SECRET' } },
+        { API_SECRET: 'unrelated-secret-value' } as TestBindings
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(GitHubWorkflowValidationError);
+    expect((caught as GitHubWorkflowValidationError).message).toContain(
+      'Details were omitted because protected values were in scope.'
+    );
+    expect(`${caught}`).not.toContain('unrelated-secret-value');
+  });
+
+  it('treats step display-name expressions as best effort', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Best effort display name',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'named',
+                name: "${{ fromJSON('not-json') }}",
+                run: 'echo ok',
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      conclusion: 'success',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({ code: 'STEP_NAME_EVALUATION_FAILED' }),
+      ]),
+    });
+    expect(originalScript(harness.calls[0]!)).toBe('echo ok');
+  });
+
+  it('applies continue-on-error to step preparation expressions', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Continued preparation failure',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'invalid',
+                run: "echo ${{ fromJSON('not-json') }}",
+                'continue-on-error': true,
+              },
+              { id: 'next', run: 'echo next' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'success',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({ code: 'STEP_EXECUTION_ERROR' }),
+      ]),
+    });
+    expect(result.jobs[0]?.conclusion).toBe('success');
+    expect(harness.calls).toHaveLength(1);
+    expect(originalScript(harness.calls[0]!)).toBe('echo next');
+  });
+
+  it.each([
+    [
+      'env',
+      {
+        env: { BROKEN: "${{ fromJSON('not-json') }}" },
+        run: 'echo should-not-run',
+      },
+    ],
+    [
+      'if',
+      {
+        if: "${{ fromJSON('not-json') }}",
+        run: 'echo should-not-run',
+      },
+    ],
+  ] satisfies Array<[string, Record<string, unknown>]>)(
+    'retains failed %s evaluation and runs always cleanup',
+    async (_feature, invalidStep) => {
+      const harness = createRunnerHarness();
+
+      const result = await runWorkflow(
+        {
+          name: 'Failed pre-step evaluation',
+          on: 'push',
+          jobs: {
+            test: {
+              'runs-on': 'ubuntu-latest',
+              steps: [
+                {
+                  id: 'invalid',
+                  ...invalidStep,
+                  'continue-on-error': true,
+                },
+                { id: 'cleanup', if: '${{ always() }}', run: 'echo cleanup' },
+              ],
+            },
+          },
+        },
+        harness.runner
+      );
+
+      expect(result.jobs[0]).toMatchObject({
+        conclusion: 'failure',
+        steps: [
+          {
+            id: 'invalid',
+            outcome: 'failure',
+            conclusion: 'failure',
+            warnings: expect.arrayContaining([
+              expect.objectContaining({
+                code: 'STEP_EXECUTION_ERROR',
+                message: expect.stringContaining(
+                  'Expression evaluation failed'
+                ),
+              }),
+            ]),
+          },
+          { id: 'cleanup', conclusion: 'success' },
+        ],
+      });
+      expect(harness.calls).toHaveLength(1);
+      expect(originalScript(harness.calls[0]!)).toBe('echo cleanup');
+    }
+  );
+
+  it('keeps the original failure when continue-on-error cannot be evaluated', async () => {
+    const harness = createRunnerHarness((call) =>
+      call.options.name.endsWith(':failed') ? { exitCode: 7 } : {}
+    );
+
+    const result = await runWorkflow(
+      {
+        name: 'Invalid continuation expression',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'failed',
+                run: 'exit 7',
+                'continue-on-error': "${{ fromJSON('not-json') }}",
+              },
+              { id: 'cleanup', if: '${{ always() }}', run: 'echo cleanup' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]).toMatchObject({
+      conclusion: 'failure',
+      steps: [
+        {
+          id: 'failed',
+          outcome: 'failure',
+          conclusion: 'failure',
+          exitCode: 7,
+          warnings: expect.arrayContaining([
+            expect.objectContaining({
+              code: 'STEP_CONTINUE_ON_ERROR_INVALID',
+            }),
+          ]),
+        },
+        { id: 'cleanup', conclusion: 'success' },
+      ],
+    });
+    expect(harness.calls).toHaveLength(2);
+  });
+
+  it('falls back to the job timeout when a step timeout expression fails', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Invalid step timeout',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'timeout',
+                run: 'echo ok',
+                'timeout-minutes': "${{ fromJSON('not-json') }}",
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      conclusion: 'success',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({ code: 'STEP_TIMEOUT_INVALID' }),
+      ]),
+    });
+    expect(originalScript(harness.calls[0]!)).toBe('echo ok');
   });
 
   it('blocks protected workflow env before conditions are evaluated', async () => {
@@ -3163,9 +3711,13 @@ describe('executeGitHubAction', () => {
         { secrets: { API_TOKEN: 'NODE_OPTIONS' } },
         { NODE_OPTIONS: '--require=/workspace/hook.cjs' } as TestBindings
       )
-    ).rejects.toThrow(
-      'Secret binding NODE_OPTIONS conflicts with a protected runner environment variable'
-    );
+    ).rejects.toMatchObject({
+      code: 'INVALID_OPTION',
+      phase: 'configure',
+      option: 'secrets.API_TOKEN',
+      message:
+        'Invalid actions-compat option secrets.API_TOKEN: NODE_OPTIONS conflicts with a protected runner environment variable',
+    });
     expect(harness.calls).toHaveLength(0);
   });
 
@@ -3238,7 +3790,13 @@ describe('executeGitHubAction', () => {
         },
       },
       harness.runner,
-      { logger: { warn: (warning) => logged.push(warning) } }
+      {
+        logger: {
+          warn: (warning) => {
+            logged.push(warning);
+          },
+        },
+      }
     );
 
     expect(result.jobs[0]?.steps[0]).toMatchObject({
@@ -3298,7 +3856,7 @@ describe('executeGitHubAction', () => {
     expect(JSON.stringify(result)).not.toContain('unsafe output');
   });
 
-  it('suppresses later public data after the sandbox registers a dynamic mask', async () => {
+  it('blocks later sandbox runners after a dynamic mask is registered', async () => {
     const masked = 'dynamic-token';
     let call = 0;
     const harness = createRunnerHarness(() => {
@@ -3317,7 +3875,11 @@ describe('executeGitHubAction', () => {
             'runs-on': 'ubuntu-latest',
             steps: [
               { id: 'mask', run: 'register mask' },
-              { id: 'after', run: 'print masked value' },
+              {
+                id: 'after',
+                run: 'print masked value',
+                'continue-on-error': true,
+              },
             ],
           },
         },
@@ -3325,7 +3887,7 @@ describe('executeGitHubAction', () => {
       harness.runner
     );
 
-    expect(harness.calls).toHaveLength(2);
+    expect(harness.calls).toHaveLength(1);
     expect(result.jobs[0]?.steps[0]).toMatchObject({
       outcome: 'success',
       stdout: '',
@@ -3338,12 +3900,245 @@ describe('executeGitHubAction', () => {
       ])
     );
     expect(result.jobs[0]?.steps[1]).toMatchObject({
-      outcome: 'success',
+      outcome: 'failure',
+      conclusion: 'success',
       stdout: '',
       stderr: '',
       outputs: {},
     });
+    expect(result.jobs[0]?.steps[1]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'DYNAMIC_MASK_RUNNER_BLOCKED' }),
+      ])
+    );
     expect(JSON.stringify(result)).not.toContain(masked);
+  });
+
+  it('does not expose dynamically masked values through later expression errors', async () => {
+    const masked = 'dynamic-expression-token';
+    const metadata = encode(
+      [
+        'name: Masked output action',
+        'outputs:',
+        '  parsed:',
+        '    value: ${{ fromJSON(steps.seed.outputs.payload) }}',
+        'runs:',
+        '  using: composite',
+        '  steps:',
+        '    - id: seed',
+        '      run: echo seed',
+        '      shell: bash',
+      ].join('\n')
+    );
+    let command = 0;
+    const harness = createRunnerHarness((call) => {
+      if (call.options.name.endsWith('-metadata')) {
+        return { stdout: `${LOCAL_ACTION_MARKER}ok:${metadata}` };
+      }
+      command += 1;
+      return command === 1
+        ? { registeredMasks: true, outputs: { payload: masked } }
+        : {};
+    });
+
+    const result = await runWorkflow(
+      {
+        name: 'Dynamic mask expression errors',
+        on: 'push',
+        jobs: {
+          test: {
+            name: "${{ fromJSON(steps.mask.outputs.payload || 'null') || 'fallback' }}",
+            'runs-on': 'ubuntu-latest',
+            'continue-on-error': '${{ fromJSON(steps.mask.outputs.payload) }}',
+            outputs: {
+              parsed: '${{ fromJSON(steps.mask.outputs.payload) }}',
+            },
+            steps: [
+              { id: 'mask', run: 'register mask' },
+              { id: 'emit', run: 'emit value' },
+              {
+                id: 'condition',
+                if: '${{ always() && fromJSON(steps.mask.outputs.payload) }}',
+                run: 'should not run',
+              },
+              {
+                id: 'action',
+                if: '${{ always() }}',
+                uses: './action',
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(harness.calls).toHaveLength(1);
+    expect(result.jobs[0]?.steps[2]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'STEP_EXECUTION_ERROR',
+          step: 'condition',
+        }),
+      ])
+    );
+    expect(result.jobs[0]?.steps[3]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'DYNAMIC_MASK_RUNNER_BLOCKED',
+          step: 'action',
+        }),
+      ])
+    );
+    expect(result.jobs[0]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'JOB_OUTPUT_EVALUATION_FAILED',
+          feature: 'job.outputs',
+        }),
+        expect.objectContaining({
+          code: 'JOB_CONTINUE_ON_ERROR_INVALID',
+        }),
+        expect.objectContaining({
+          code: 'JOB_NAME_EVALUATION_FAILED',
+        }),
+      ])
+    );
+    expect(result.jobs[0]?.name).toBe('fallback');
+    expect(JSON.stringify(result)).not.toContain(masked);
+  });
+
+  it('does not load local action metadata after a dynamic mask', async () => {
+    const masked = 'dynamic-action-runtime';
+    const metadata = encode(
+      ['name: Masked runtime', 'runs:', `  using: ${masked}`].join('\n')
+    );
+    const harness = createRunnerHarness((call) =>
+      call.options.name.endsWith('-metadata')
+        ? { stdout: `${LOCAL_ACTION_MARKER}ok:${metadata}` }
+        : { registeredMasks: true }
+    );
+
+    const result = await runWorkflow(
+      {
+        name: 'Dynamic action runtime',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              { id: 'mask', run: 'register mask' },
+              { id: 'action', uses: './action' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[1]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'DYNAMIC_MASK_RUNNER_BLOCKED',
+          message:
+            'The step requires a new Sandbox runner, but a prior dynamic mask cannot be transferred safely between runners.',
+        }),
+      ])
+    );
+    expect(harness.calls).toHaveLength(1);
+    expect(JSON.stringify(result)).not.toContain(masked);
+  });
+
+  it('keeps paths-filter outputs internal after public data is blocked', async () => {
+    const masked = 'dynamicfiltertoken';
+    const harness = createRunnerHarness((call) => {
+      if (call.options.name === 'actions-compat:changed-paths') {
+        return {
+          rawLogs: {
+            stdout: `${CHANGED_PATHS_MARKER}ok:${encode('src/index.ts\0')}\n`,
+          },
+        };
+      }
+      if (call.options.name.endsWith(':mask')) {
+        return { registeredMasks: true };
+      }
+      return {};
+    });
+
+    const result = await runWorkflow(
+      {
+        name: 'Masked paths-filter outputs',
+        on: { push: { paths: ['**'] } },
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              { id: 'mask', run: 'register mask' },
+              {
+                id: 'filter',
+                uses: 'dorny/paths-filter@v3',
+                with: {
+                  filters: `${masked}:\n  - '**'`,
+                },
+              },
+              {
+                id: 'consume',
+                if: `\${{ steps.filter.outputs.${masked} == 'true' }}`,
+                uses: 'example/worker-only@v1',
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(harness.calls).toHaveLength(2);
+    expect(result.jobs[0]?.steps[1]?.outputs).toEqual({});
+    expect(result.jobs[0]?.steps[2]).toMatchObject({ outcome: 'success' });
+    expect(result.jobs[0]?.steps[2]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'REMOTE_ACTION_UNSUPPORTED' }),
+      ])
+    );
+    expect(JSON.stringify(result)).not.toContain(masked);
+  });
+
+  it('blocks an on-demand changed-path runner after a dynamic mask', async () => {
+    const harness = createRunnerHarness(() => ({ registeredMasks: true }));
+
+    const result = await runWorkflow(
+      {
+        name: 'Masked lazy paths filter',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              { id: 'mask', run: 'register mask' },
+              {
+                id: 'filter',
+                uses: 'dorny/paths-filter@v3',
+                with: { filters: "source:\n  - 'src/**'" },
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(harness.calls).toHaveLength(1);
+    expect(result.jobs[0]?.steps[1]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'failure',
+      outputs: {},
+    });
+    expect(result.jobs[0]?.steps[1]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'DYNAMIC_MASK_RUNNER_BLOCKED' }),
+      ])
+    );
   });
 
   it('suppresses later public data when a dynamically masked stream overflows', async () => {
@@ -3377,7 +4172,7 @@ describe('executeGitHubAction', () => {
       harness.runner
     );
 
-    expect(harness.calls).toHaveLength(2);
+    expect(harness.calls).toHaveLength(1);
     expect(result.jobs[0]?.steps[0]).toMatchObject({
       outcome: 'failure',
       conclusion: 'success',
@@ -3386,11 +4181,16 @@ describe('executeGitHubAction', () => {
       outputs: {},
     });
     expect(result.jobs[0]?.steps[1]).toMatchObject({
-      outcome: 'success',
+      outcome: 'failure',
       stdout: '',
       stderr: '',
       outputs: {},
     });
+    expect(result.jobs[0]?.steps[1]?.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'DYNAMIC_MASK_RUNNER_BLOCKED' }),
+      ])
+    );
     expect(JSON.stringify(result)).not.toContain(masked);
   });
 
@@ -3442,24 +4242,272 @@ describe('executeGitHubAction', () => {
       stdout: `${LOCAL_ACTION_MARKER}ok:${metadata}`,
     }));
 
-    await expect(
-      runWorkflow(
-        {
-          name: 'Concurrent local action',
-          on: 'push',
-          jobs: {
-            test: {
-              'runs-on': 'ubuntu-latest',
-              steps: [{ uses: './action' }],
-            },
+    const result = await runWorkflow(
+      {
+        name: 'Concurrent local action',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [{ uses: './action' }],
           },
         },
-        harness.runner
-      )
-    ).rejects.toThrow(
-      'uses unsupported background, wait, cancel, or parallel step syntax'
+      },
+      harness.runner
     );
+
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'failure',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({
+          code: 'LOCAL_ACTION_METADATA_INVALID',
+          message: expect.stringContaining(
+            'uses unsupported background, wait, cancel, or parallel'
+          ),
+        }),
+      ]),
+    });
     expect(harness.calls).toHaveLength(1);
+  });
+
+  it('honors continue-on-error for missing local action metadata', async () => {
+    const harness = createRunnerHarness((call) =>
+      call.options.name.endsWith('-metadata')
+        ? { stdout: `${LOCAL_ACTION_MARKER}missing:` }
+        : {}
+    );
+
+    const result = await runWorkflow(
+      {
+        name: 'Continued missing local action',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'local',
+                uses: './action',
+                'continue-on-error': true,
+              },
+              { id: 'next', run: 'echo next' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]).toMatchObject({
+      conclusion: 'success',
+      steps: [
+        {
+          id: 'local',
+          outcome: 'failure',
+          conclusion: 'success',
+          warnings: expect.arrayContaining([
+            expect.objectContaining({
+              code: 'LOCAL_ACTION_METADATA_INVALID',
+            }),
+          ]),
+        },
+        { id: 'next', conclusion: 'success' },
+      ],
+    });
+    expect(originalScript(harness.calls[1]!)).toBe('echo next');
+    expect(harness.calls).toHaveLength(2);
+  });
+
+  it('honors continue-on-error for invalid local action paths', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Invalid local action path',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'local',
+                uses: './../outside',
+                'continue-on-error': true,
+              },
+              { id: 'next', run: 'echo next' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]).toMatchObject({
+      conclusion: 'success',
+      steps: [
+        {
+          id: 'local',
+          outcome: 'failure',
+          conclusion: 'success',
+          warnings: expect.arrayContaining([
+            expect.objectContaining({ code: 'LOCAL_ACTION_METADATA_INVALID' }),
+          ]),
+        },
+        { id: 'next', conclusion: 'success' },
+      ],
+    });
+    expect(harness.calls).toHaveLength(1);
+    expect(originalScript(harness.calls[0]!)).toBe('echo next');
+  });
+
+  it('honors continue-on-error when the local action metadata runner rejects', async () => {
+    const harness = createRunnerHarness((call) => {
+      if (call.options.name.endsWith('-metadata')) {
+        throw new Error('provider detail');
+      }
+      return {};
+    });
+
+    const result = await runWorkflow(
+      {
+        name: 'Local action provider failure',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'local',
+                uses: './action',
+                'continue-on-error': true,
+              },
+              { id: 'next', run: 'echo next' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'success',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({
+          code: 'LOCAL_ACTION_METADATA_INVALID',
+          message: 'Could not load local action action.',
+        }),
+      ]),
+    });
+    expect(result.jobs[0]?.conclusion).toBe('success');
+    expect(originalScript(harness.calls[1]!)).toBe('echo next');
+  });
+
+  it('honors continue-on-error for an invalid working directory', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Invalid working directory',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'invalid',
+                run: 'echo invalid',
+                'working-directory': 'invalid\0directory',
+                'continue-on-error': true,
+              },
+              { id: 'next', run: 'echo next' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'success',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({
+          code: 'STEP_WORKING_DIRECTORY_INVALID',
+        }),
+      ]),
+    });
+    expect(result.jobs[0]?.conclusion).toBe('success');
+    expect(harness.calls).toHaveLength(1);
+    expect(originalScript(harness.calls[0]!)).toBe('echo next');
+  });
+
+  it('releases runner reservations when command validation fails', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Invalid command reservations',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              ...Array.from({ length: 11 }, (_, index) => ({
+                id: `invalid-${index}`,
+                run: 'echo invalid',
+                'working-directory': 'invalid\0directory',
+                'continue-on-error': true,
+              })),
+              { id: 'next', run: 'echo next' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.conclusion).toBe('success');
+    expect(harness.calls).toHaveLength(1);
+    expect(originalScript(harness.calls[0]!)).toBe('echo next');
+  });
+
+  it('honors continue-on-error for invalid checkout inputs', async () => {
+    const harness = createRunnerHarness();
+
+    const result = await runWorkflow(
+      {
+        name: 'Invalid checkout path',
+        on: 'push',
+        jobs: {
+          test: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                id: 'checkout',
+                uses: 'actions/checkout@v4',
+                with: { path: '../outside' },
+                'continue-on-error': true,
+              },
+              { id: 'next', run: 'echo next' },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    expect(result.jobs[0]?.steps[0]).toMatchObject({
+      outcome: 'failure',
+      conclusion: 'success',
+      warnings: expect.arrayContaining([
+        expect.objectContaining({ code: 'STEP_ACTION_SETUP_INVALID' }),
+      ]),
+    });
+    expect(result.jobs[0]?.conclusion).toBe('success');
+    expect(harness.calls).toHaveLength(1);
+    expect(originalScript(harness.calls[0]!)).toBe('echo next');
   });
 
   it('reports a successful composite exit code after a continued nested failure', async () => {
@@ -3876,11 +4924,9 @@ describe('executeGitHubAction', () => {
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(
       16 * 1024 * 1024
     );
-    expect(result.warnings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ code: 'RESULT_PAYLOAD_TRUNCATED' }),
-      ])
-    );
+    expect(result.warnings).toEqual([
+      expect.objectContaining({ code: 'WORKFLOW_TRIGGER_SKIPPED' }),
+    ]);
   });
 
   it('returns annotations parsed from stderr', async () => {

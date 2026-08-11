@@ -1,9 +1,39 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  containsExpressionFunctionCall,
   evaluateExpression,
   interpolate,
   interpolateString,
 } from './expression';
+
+describe('containsExpressionFunctionCall', () => {
+  const hashFiles = new Set(['hashfiles']);
+
+  it('recognizes spaced calls in wrapped and bare workflow expressions', () => {
+    expect(
+      containsExpressionFunctionCall(
+        { run: `echo "\${{ hashFiles ('**') }}"` },
+        hashFiles
+      )
+    ).toBe(true);
+    expect(
+      containsExpressionFunctionCall(
+        { if: "hashFiles ('**') != ''" },
+        hashFiles,
+        { bareExpressionKeys: new Set(['if']) }
+      )
+    ).toBe(true);
+  });
+
+  it('ignores function-like text outside workflow expressions', () => {
+    expect(
+      containsExpressionFunctionCall(
+        { run: `echo "hashFiles ('**') is documented here"` },
+        hashFiles
+      )
+    ).toBe(false);
+  });
+});
 
 describe('evaluateExpression', () => {
   it('uses GitHub Actions coercion and logical operand semantics', () => {

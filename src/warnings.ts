@@ -1,44 +1,37 @@
-import type { ActionsCompatLogger, CompatibilityWarning } from './types';
+import type { CompatibilityWarning } from './types';
+import { utf8Prefix } from './text';
 
-export const consoleLogger: ActionsCompatLogger = {
-  warn(warning) {
-    console.warn(
-      JSON.stringify({
-        level: 'warn',
-        component: 'actions-compat',
-        ...warning,
-      })
-    );
-  },
-};
+const MAX_WORKFLOW_NAME_BYTES = 4096;
 
 export class WarningCollector {
   readonly warnings: CompatibilityWarning[] = [];
   private readonly keys = new Set<string>();
+  private readonly sanitize: (value: string, maxBytes: number) => string;
 
   constructor(
     workflow: string,
-    private readonly logger: ActionsCompatLogger = consoleLogger
+    sanitize: (value: string, maxBytes: number) => string = boundedWarningText
   ) {
-    this.workflow = boundedWarningText(workflow, 1024);
+    this.sanitize = sanitize;
+    this.workflow = this.text(workflow, MAX_WORKFLOW_NAME_BYTES);
   }
 
   private readonly workflow: string;
 
   add(warning: Omit<CompatibilityWarning, 'workflow'>): CompatibilityWarning {
-    const resolved: CompatibilityWarning = {
+    const resolved: CompatibilityWarning = Object.freeze({
       ...warning,
       workflow: this.workflow,
-      code: boundedWarningText(warning.code, 256),
-      message: boundedWarningText(warning.message, 4096),
-      feature: boundedWarningText(warning.feature, 1024),
-      ...(warning.job ? { job: boundedWarningText(warning.job, 1024) } : {}),
+      code: warning.code,
+      message: this.text(warning.message, 4096),
+      feature: this.text(warning.feature, 1024),
+      ...(warning.job ? { job: this.text(warning.job, 1024) } : {}),
       ...(warning.jobInstance
-        ? { jobInstance: boundedWarningText(warning.jobInstance, 1024) }
+        ? { jobInstance: this.text(warning.jobInstance, 1024) }
         : {}),
-      ...(warning.step ? { step: boundedWarningText(warning.step, 1024) } : {}),
-      ...(warning.path ? { path: boundedWarningText(warning.path, 1024) } : {}),
-    };
+      ...(warning.step ? { step: this.text(warning.step, 1024) } : {}),
+      ...(warning.path ? { path: this.text(warning.path, 1024) } : {}),
+    });
     const key = [
       resolved.code,
       resolved.job,
@@ -50,9 +43,12 @@ export class WarningCollector {
     if (!this.keys.has(key)) {
       this.keys.add(key);
       this.warnings.push(resolved);
-      this.logger.warn(resolved);
     }
     return resolved;
+  }
+
+  private text(value: string, maxBytes: number): string {
+    return boundedWarningText(this.sanitize(value, maxBytes), maxBytes);
   }
 
   include(warnings: CompatibilityWarning[]): void {
@@ -72,9 +68,5 @@ export class WarningCollector {
 }
 
 function boundedWarningText(value: string, maxBytes: number): string {
-  const encoded = new TextEncoder().encode(value);
-  if (encoded.byteLength <= maxBytes) {
-    return value;
-  }
-  return new TextDecoder().decode(encoded.slice(0, maxBytes));
+  return utf8Prefix(value, maxBytes);
 }

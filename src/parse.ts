@@ -1,14 +1,18 @@
 import { parseWorkflow } from '@actions/workflow-parser';
 import type { TraceWriter } from '@actions/workflow-parser';
-import { GitHubWorkflowValidationError } from './errors';
+import {
+  ActionsCompatConfigurationError,
+  GitHubWorkflowValidationError,
+} from './errors';
+import { deriveCompatibilityWarnings } from './compatibility-warnings';
 import type {
-  CompatibilityWarning,
   GitHubWorkflow,
-  ParsedGitHubAction,
+  ParsedGitHubWorkflow,
   WorkflowTriggerConfiguration,
   WorkflowTriggerEvent,
 } from './types';
 import { parseBoundedYaml } from './yaml';
+import { utf8Prefix } from './text';
 
 const DEFAULT_WORKFLOW_PATH = '<workflow>';
 export const MAX_WORKFLOW_SOURCE_BYTES = 1024 * 1024;
@@ -19,10 +23,23 @@ const MAX_PARSE_JOBS = 1000;
 const MAX_PARSE_STEPS = 5000;
 const MAX_WORKFLOW_PARSER_ISSUES = 100;
 
-export function parseGitHubAction(
+export function parseGitHubWorkflow(
   source: string,
   path = DEFAULT_WORKFLOW_PATH
-): ParsedGitHubAction {
+): ParsedGitHubWorkflow {
+  if (typeof source !== 'string') {
+    throw new ActionsCompatConfigurationError('source', 'must be a string');
+  }
+  if (
+    typeof path !== 'string' ||
+    path.length === 0 ||
+    !fitsUtf8Limit(path, 1024)
+  ) {
+    throw new ActionsCompatConfigurationError(
+      'path',
+      'must be a non-empty string no longer than 1024 UTF-8 bytes'
+    );
+  }
   if (!fitsUtf8Limit(source, MAX_WORKFLOW_SOURCE_BYTES)) {
     throw new GitHubWorkflowValidationError(path, [
       {
@@ -94,9 +111,12 @@ export function parseGitHubAction(
   return {
     path,
     workflow: value,
-    warnings: compatibilityWarnings(value, path),
+    warnings: deriveCompatibilityWarnings(value, path),
   };
 }
+
+/** @deprecated Use `parseGitHubWorkflow`. */
+export const parseGitHubAction = parseGitHubWorkflow;
 
 class WorkflowParserIssueLimitError extends Error {}
 
@@ -265,112 +285,6 @@ function isWorkflow(value: unknown): value is GitHubWorkflow {
   );
 }
 
-function compatibilityWarnings(
-  workflow: GitHubWorkflow,
-  path: string
-): CompatibilityWarning[] {
-  const name = scalarString(workflow.name) || path;
-  const warnings: CompatibilityWarning[] = [];
-  if (workflow.permissions !== undefined) {
-    warnings.push(
-      warning(name, path, 'permissions', 'WORKFLOW_PERMISSIONS_NOOP', {
-        message:
-          '`permissions` is a GitHub token policy and has no effect without GitHub Actions.',
-        behavior: 'no-op',
-      })
-    );
-  }
-  if (workflow.concurrency !== undefined) {
-    warnings.push(
-      warning(name, path, 'concurrency', 'WORKFLOW_CONCURRENCY_NOOP', {
-        message:
-          '`concurrency` does not cancel or serialize Cloudflare Workflow instances.',
-        behavior: 'no-op',
-      })
-    );
-  }
-
-  for (const [jobId, job] of Object.entries(workflow.jobs)) {
-    for (const [field, code, message] of [
-      [
-        'permissions',
-        'JOB_PERMISSIONS_NOOP',
-        'Job permissions have no effect without a GitHub token.',
-      ],
-      [
-        'concurrency',
-        'JOB_CONCURRENCY_NOOP',
-        'Job concurrency does not cancel or serialize Cloudflare runners.',
-      ],
-      [
-        'container',
-        'JOB_CONTAINER_NOOP',
-        'Job containers are not nested inside the Cloudflare Sandbox container.',
-      ],
-      [
-        'services',
-        'JOB_SERVICES_NOOP',
-        'Service containers are not started in the Cloudflare Sandbox.',
-      ],
-      [
-        'snapshot',
-        'JOB_SNAPSHOT_NOOP',
-        'GitHub custom runner images are not generated from Cloudflare Sandbox snapshots.',
-      ],
-      [
-        'environment',
-        'JOB_ENVIRONMENT_NOOP',
-        'GitHub environments, approvals, and deployments are not contacted.',
-      ],
-    ] as const) {
-      if (job[field] !== undefined) {
-        warnings.push(
-          warning(name, path, field, code, {
-            message,
-            behavior: 'no-op',
-            job: jobId,
-          })
-        );
-      }
-    }
-    if (job.uses !== undefined) {
-      warnings.push(
-        warning(name, path, 'reusable-workflows', 'REUSABLE_WORKFLOW_NOOP', {
-          message:
-            'Reusable workflow jobs are accepted but skipped; import the called workflow directly.',
-          behavior: 'no-op',
-          job: jobId,
-        })
-      );
-    }
-  }
-  return warnings;
-}
-
-function warning(
-  workflow: string,
-  path: string,
-  feature: string,
-  code: string,
-  details: Pick<CompatibilityWarning, 'message' | 'behavior'> & {
-    job?: string;
-  }
-): CompatibilityWarning {
-  return {
-    workflow: boundedText(workflow, 1024),
-    path: boundedText(path, 1024),
-    feature: boundedText(feature, 256),
-    code: boundedText(code, 256),
-    message: boundedText(details.message, 4096),
-    behavior: details.behavior,
-    ...(details.job ? { job: boundedText(details.job, 512) } : {}),
-  };
-}
-
-function scalarString(value: unknown): string {
-  return value === undefined || value === null ? '' : String(value);
-}
-
 function fitsUtf8Limit(value: string, maxBytes: number): boolean {
   return (
     value.length <= maxBytes &&
@@ -378,14 +292,12 @@ function fitsUtf8Limit(value: string, maxBytes: number): boolean {
   );
 }
 
+function scalarString(value: unknown): string {
+  return value === undefined || value === null ? '' : String(value);
+}
+
 function boundedText(value: string, maxBytes: number): string {
-  if (fitsUtf8Limit(value, maxBytes)) {
-    return value;
-  }
-  const candidate = value.slice(0, maxBytes);
-  return new TextDecoder().decode(
-    new TextEncoder().encode(candidate).slice(0, maxBytes)
-  );
+  return utf8Prefix(value, maxBytes);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

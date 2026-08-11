@@ -11,6 +11,41 @@ import { findChangedPaths, readPushedCommitRange } from './changed-paths';
 const RESULT_MARKER = '__ACTIONS_COMPAT_CHANGED_PATHS_V1__';
 
 describe('findChangedPaths', () => {
+  it('returns a conservative error when the changed-path runner rejects', async () => {
+    const parent = {
+      runner: async () => {
+        throw new Error('provider detail');
+      },
+    } as unknown as CiRunnerResult;
+
+    await expect(findChangedPaths(parent, pushEvent())).resolves.toEqual({
+      paths: null,
+      error:
+        'The changed-path runner failed before a bounded diff was available.',
+    });
+  });
+
+  it('returns a conservative error when changed-path logs reject', async () => {
+    const parent = {
+      runner: async () =>
+        ({
+          logs: {
+            stdout: new ReadableStream({
+              start(controller) {
+                controller.error(new Error('stream detail'));
+              },
+            }),
+            stderr: '',
+          },
+        }) as unknown as CiRunnerResult,
+    } as unknown as CiRunnerResult;
+
+    await expect(findChangedPaths(parent, pushEvent())).resolves.toEqual({
+      paths: null,
+      error:
+        'The changed-path runner failed before a bounded diff was available.',
+    });
+  });
   it('retains and parses a changed-path payload larger than the step log limit', async () => {
     const longPath = `${'nested/'.repeat(130_000)}file.txt`;
     const payload = Buffer.from(`${longPath}\0`).toString('base64');

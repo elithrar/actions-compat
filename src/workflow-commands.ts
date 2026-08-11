@@ -238,30 +238,69 @@ export function redactValues(
   source: string,
   values: readonly string[]
 ): string {
+  let offset = 0;
+  let redacted = '';
+  for (const [start, end] of overlappingValueRanges(source, values)) {
+    redacted +=
+      source.slice(offset, start) + '*'.repeat(Math.min(3, end - start));
+    offset = end;
+  }
+  return redacted + source.slice(offset);
+}
+
+export function* overlappingValueRanges(
+  source: string,
+  values: readonly string[]
+): Generator<readonly [start: number, end: number]> {
   const candidates = [...new Set(values.filter(Boolean))].sort(
     (left, right) => right.length - left.length
   );
   let offset = 0;
-  let redacted = '';
   while (offset < source.length) {
-    let match: string | undefined;
-    let matchIndex = source.length;
+    let start = source.length;
+    let end = source.length;
     for (const candidate of candidates) {
       const index = source.indexOf(candidate, offset);
-      if (index >= 0 && index < matchIndex) {
-        match = candidate;
-        matchIndex = index;
+      if (index < 0 || index > start) {
+        continue;
+      }
+      if (index < start) {
+        start = index;
+        end = index + candidate.length;
+      } else {
+        end = Math.max(end, index + candidate.length);
       }
     }
-    if (!match) {
-      redacted += source.slice(offset);
-      break;
+    if (start === source.length) {
+      return;
     }
-    redacted +=
-      source.slice(offset, matchIndex) + '*'.repeat(Math.min(3, match.length));
-    offset = matchIndex + match.length;
+
+    let searchOffset = start + 1;
+    while (searchOffset < end) {
+      let nextStart = end;
+      let nextEnd = end;
+      for (const candidate of candidates) {
+        const index = source.indexOf(candidate, searchOffset);
+        if (index < 0 || index >= end || index > nextStart) {
+          continue;
+        }
+        if (index < nextStart) {
+          nextStart = index;
+          nextEnd = index + candidate.length;
+        } else {
+          nextEnd = Math.max(nextEnd, index + candidate.length);
+        }
+      }
+      if (nextStart === end) {
+        break;
+      }
+      end = Math.max(end, nextEnd);
+      searchOffset = nextStart + 1;
+    }
+
+    yield [start, end];
+    offset = end;
   }
-  return redacted;
 }
 
 function parseProperties(source: string): Record<string, string> {

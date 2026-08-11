@@ -14,11 +14,23 @@ export { CiSandbox } from '@cloudflare/ci/worker';
 export type { CiBindings, RunnerOptions } from '@cloudflare/ci/worker';
 
 export {
+  ACTIONS_COMPAT_ERROR_CODES,
+  ActionsCompatConfigurationError,
+  ActionsCompatError,
   GitHubWorkflowRunError,
   GitHubWorkflowValidationError,
 } from './errors';
+export type {
+  ActionsCompatErrorCode,
+  ActionsCompatErrorContext,
+  ActionsCompatErrorJson,
+  ActionsCompatErrorOptions,
+  ActionsCompatErrorPhase,
+  WorkflowValidationIssue,
+} from './errors';
 export {
   evaluateExpression,
+  ExpressionOutputLimitError,
   interpolate,
   interpolateString,
 } from './expression';
@@ -26,21 +38,41 @@ export type {
   ExpressionContext,
   ExpressionEvaluationOptions,
   ExpressionStatus,
+  InterpolationOptions,
 } from './expression';
-export { importGitHubAction } from './import';
-export { parseGitHubAction } from './parse';
+export {
+  defineGitHubWorkflow,
+  importGitHubAction,
+  importGitHubWorkflow,
+} from './import';
+export type { GitHubWorkflowClass, GitHubWorkflowInstance } from './import';
+export { consoleLogger } from './logging';
+export { parseGitHubAction, parseGitHubWorkflow } from './parse';
 export type {
+  ActionsCompatLogEvent,
   ActionsCompatLogger,
+  CompatibilityWarningCode,
   CompatibilityWarning,
   CompatibilityWarningBehavior,
   GitHubAnnotation,
+  GitHubActionPipelineInput,
   GitHubJobResult,
   GitHubStepResult,
   GitHubWorkflow,
   GitHubWorkflowExecutionResult,
+  GitHubWorkflowPipelineInput,
   GitHubWorkflowRunResult,
+  ImportGitHubWorkflowOptions,
   ImportGitHubActionOptions,
+  MatrixConfiguration,
   ParsedGitHubAction,
+  ParsedGitHubWorkflow,
+  RunDefaults,
+  SecretBindingMap,
+  StepOutcome,
+  WorkflowConclusion,
+  WorkflowEnvironment,
+  WorkflowScalar,
   WorkflowJob,
   WorkflowRunnerSelection,
   WorkflowSchedule,
@@ -49,3 +81,4 @@ export type {
   WorkflowTriggerConfiguration,
   WorkflowTriggerEvent,
 } from './types';
+export { COMPATIBILITY_WARNING_CODES } from './types';

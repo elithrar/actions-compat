@@ -8,5 +8,5 @@
   "arrowParens": "always",
   "printWidth": 80,
   "experimentalSortPackageJson": false,
-  "ignorePatterns": ["/dist", "/coverage", "/.wrangler"]
+  "ignorePatterns": ["/dist", "/coverage", "/.wrangler", "/test-d/api"]
 }

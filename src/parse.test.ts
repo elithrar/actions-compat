@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { GitHubWorkflowValidationError } from './errors';
+import {
+  ActionsCompatConfigurationError,
+  GitHubWorkflowValidationError,
+} from './errors';
 import { MAX_WORKFLOW_SOURCE_BYTES, parseGitHubAction } from './parse';
 
 const parseWorkflow = vi.hoisted(() =>
@@ -31,6 +34,21 @@ function getValidationError(run: () => unknown): GitHubWorkflowValidationError {
 }
 
 describe('parseGitHubAction', () => {
+  it.each([
+    [42, undefined, 'source'],
+    ['on: push\njobs: {}', '', 'path'],
+    ['on: push\njobs: {}', 42, 'path'],
+  ])('rejects malformed public arguments %#', (source, path, option) => {
+    expect(() =>
+      parseGitHubAction(source as string, path as string | undefined)
+    ).toThrow(
+      expect.objectContaining<Partial<ActionsCompatConfigurationError>>({
+        code: 'INVALID_OPTION',
+        option,
+      })
+    );
+  });
+
   it('rejects oversized source before either YAML parser runs', () => {
     const error = getValidationError(() =>
       parseGitHubAction('x'.repeat(MAX_WORKFLOW_SOURCE_BYTES + 1))
@@ -455,7 +473,7 @@ jobs:
       'JOB_SERVICES_NOOP',
       'JOB_SNAPSHOT_NOOP',
       'JOB_ENVIRONMENT_NOOP',
-      'REUSABLE_WORKFLOW_NOOP',
+      'REUSABLE_WORKFLOW_SKIPPED',
     ]);
     expect(parsed.warnings).toEqual(
       expect.arrayContaining([
@@ -475,7 +493,7 @@ jobs:
         expect.objectContaining({
           job: 'delegated',
           feature: 'reusable-workflows',
-          behavior: 'no-op',
+          behavior: 'skipped',
         }),
       ])
     );

@@ -1,6 +1,16 @@
 import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
-import { constants as osConstants } from 'node:os';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { constants as osConstants, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
 import { describe, expect, it } from 'vitest';
 import {
   createStepRunnerTransport,
@@ -13,6 +23,8 @@ import {
 } from './command-files';
 
 const RESULT_MARKER = '__ACTIONS_COMPAT_RESULT_V1__';
+const FIRST_SECRET_MARKER = `__ACTIONS_COMPAT_SECRET_${'a'.repeat(64)}__`;
+const SECOND_SECRET_MARKER = `__ACTIONS_COMPAT_SECRET_${'b'.repeat(64)}__`;
 
 function encode(value: string): string {
   return Buffer.from(value).toString('base64');
@@ -57,6 +69,100 @@ function transportValue(
     { length: count },
     (_, index) => environment[`${prefix}_${String(index).padStart(4, '0')}`]
   ).join('');
+}
+
+function runWrapperNode(script: string): {
+  status: number | null;
+  error: Error | undefined;
+  stdout: string;
+  stderr: string;
+  expandedScript: string;
+  expandedFile: string;
+  commandFiles: Record<string, string>;
+  logOverflow: string;
+} {
+  const root = mkdtempSync(join(tmpdir(), 'actions-compat-wrapper-'));
+  try {
+    const workspace = join(root, 'workspace');
+    const commandDirectory = join(root, 'command-files');
+    mkdirSync(workspace);
+    mkdirSync(commandDirectory);
+
+    const scriptPath = join(commandDirectory, 'script');
+    const shellPath = join(commandDirectory, 'shell');
+    const cwdPath = join(commandDirectory, 'cwd');
+    const commandFiles = Object.fromEntries(
+      ['output', 'env', 'state', 'path', 'summary'].map((name) => {
+        const file = join(commandDirectory, name);
+        writeFileSync(file, '');
+        return [name, file];
+      })
+    );
+    writeFileSync(scriptPath, script);
+    writeFileSync(shellPath, '');
+    writeFileSync(cwdPath, '.');
+
+    const wrapper = createStepWrapper();
+    const nodeStart = wrapper.indexOf("const fs = require('node:fs');");
+    const nodeEnd = wrapper.indexOf('\nACTIONS_COMPAT_NODE', nodeStart);
+    const nodeSource = wrapper
+      .slice(nodeStart, nodeEnd)
+      .replace(
+        "fs.realpathSync('/workspace')",
+        `fs.realpathSync(${JSON.stringify(workspace)})`
+      );
+    const secretMap = Buffer.from(
+      JSON.stringify({
+        [FIRST_SECRET_MARKER]: 'WRAPPER_SECRET_A',
+        [SECOND_SECRET_MARKER]: 'WRAPPER_SECRET_B',
+      })
+    ).toString('base64');
+    const execution = spawnSync(
+      process.execPath,
+      ['-', scriptPath, shellPath, cwdPath],
+      {
+        input: nodeSource,
+        encoding: 'utf8',
+        timeout: 5000,
+        env: {
+          ...process.env,
+          ACTIONS_COMPAT_STATE_DIR: join(root, 'state'),
+          ACTIONS_COMPAT_COMMAND_DIR: commandDirectory,
+          ACTIONS_COMPAT_SECRET_MAP_CHUNK_COUNT: '1',
+          ACTIONS_COMPAT_SECRET_MAP_0000: secretMap,
+          WRAPPER_SECRET_A: 'prefixAB',
+          WRAPPER_SECRET_B: 'BASECRETLONG',
+          GITHUB_OUTPUT: commandFiles.output,
+          GITHUB_ENV: commandFiles.env,
+          GITHUB_STATE: commandFiles.state,
+          GITHUB_PATH: commandFiles.path,
+          GITHUB_STEP_SUMMARY: commandFiles.summary,
+        },
+      }
+    );
+    const expandedPath = join(workspace, 'expanded.txt');
+    return {
+      status: execution.status,
+      error: execution.error,
+      stdout: execution.stdout,
+      stderr: execution.stderr,
+      expandedScript: readFileSync(scriptPath, 'utf8'),
+      expandedFile: existsSync(expandedPath)
+        ? readFileSync(expandedPath, 'utf8')
+        : '',
+      commandFiles: Object.fromEntries(
+        Object.entries(commandFiles).map(([name, file]) => [
+          name,
+          readFileSync(file, 'utf8'),
+        ])
+      ),
+      logOverflow: existsSync(join(commandDirectory, 'log-overflow'))
+        ? readFileSync(join(commandDirectory, 'log-overflow'), 'utf8')
+        : '',
+    };
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
 }
 
 describe('parseCommandFile', () => {
@@ -283,6 +389,61 @@ describe('createStepWrapper', () => {
     expect(ordinary).toContain('const trustedAdapter = false;');
     expect(trusted).toContain('const trustedAdapter = true;');
     expect(trusted).toContain('if (!trustedAdapter) {');
+  });
+
+  it('redacts overlapping runner secrets without changing marker expansion', () => {
+    const execution = runWrapperNode(
+      [
+        `first='${FIRST_SECRET_MARKER}'`,
+        `second='${SECOND_SECRET_MARKER}'`,
+        `printf '%s' '${FIRST_SECRET_MARKER}${SECOND_SECRET_MARKER}' > expanded.txt`,
+        'printf \'token=%s|%s\\n\' "$first" "$second" > "$GITHUB_OUTPUT"',
+        'printf \'%s%s\\n\' "$first" "${second#?}"',
+      ].join('\n')
+    );
+
+    expect(execution.error).toBeUndefined();
+    expect(execution.status).toBe(0);
+    expect(execution.stderr).toBe('');
+    expect(execution.stdout).toBe('***\n');
+    expect(execution.stdout).not.toContain('ASECRETLONG');
+    expect(execution.expandedFile).toBe('prefixABBASECRETLONG');
+    expect(execution.commandFiles.output).toBe(
+      `token=${FIRST_SECRET_MARKER}|${SECOND_SECRET_MARKER}\n`
+    );
+    expect(execution.expandedScript).not.toContain(FIRST_SECRET_MARKER);
+    expect(execution.expandedScript).not.toContain(SECOND_SECRET_MARKER);
+  });
+
+  it('discards protocol and public data for overlapping command-file secrets', () => {
+    const execution = runWrapperNode(
+      [
+        `first='${FIRST_SECRET_MARKER}'`,
+        `second='${SECOND_SECRET_MARKER}'`,
+        'printf \'token=%s%s\\n\' "$first" "${second#?}" > "$GITHUB_OUTPUT"',
+        'printf \'public %s%s\\n\' "$first" "${second#?}"',
+      ].join('\n')
+    );
+
+    expect(execution.error).toBeUndefined();
+    expect(execution.status).toBe(0);
+    expect(execution.stdout).toBe('');
+    expect(execution.stderr).toBe('');
+    expect(execution.commandFiles).toEqual({
+      output: '',
+      env: '',
+      state: '',
+      path: '',
+      summary: '',
+    });
+    expect(execution.logOverflow).toBe('MASKS\n');
+    expect(
+      JSON.stringify({
+        stdout: execution.stdout,
+        stderr: execution.stderr,
+        commandFiles: execution.commandFiles,
+      })
+    ).not.toContain('ASECRETLONG');
   });
 
   it.each(['sh', 'python3', 'zsh -e {0}', 'custom-shell'])(

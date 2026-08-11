@@ -515,6 +515,8 @@ if (encodedSecretMap) {
 const secretValues = Object.fromEntries(
   Object.values(secretMap).map((binding) => [binding, process.env[binding] || ''])
 );
+// Marker expansion must remain positional and exact. Overlap unioning is only
+// safe for masking; ambiguous command-file protection fails closed below.
 const replaceValues = (value, replacements, maxBytes) => {
   const entries = [...new Map(
     replacements.filter(([source]) => Boolean(source))
@@ -549,6 +551,101 @@ const replaceValues = (value, replacements, maxBytes) => {
   }
   return result;
 };
+const replacementRanges = function* (value, replacements) {
+  const entries = [...new Map(
+    replacements.filter(([source]) => Boolean(source))
+  )].sort(([left], [right]) => right.length - left.length);
+  let offset = 0;
+  while (offset < value.length) {
+    let start = value.length;
+    let end = value.length;
+    let replacement;
+    let overlapping = false;
+    for (const entry of entries) {
+      const index = value.indexOf(entry[0], offset);
+      if (index < 0 || index > start) continue;
+      if (index < start) {
+        start = index;
+        end = index + entry[0].length;
+        replacement = entry[1];
+        overlapping = false;
+      } else {
+        end = Math.max(end, index + entry[0].length);
+        overlapping = true;
+      }
+    }
+    if (start === value.length) return;
+
+    let searchOffset = start + 1;
+    while (searchOffset < end) {
+      let nextStart = end;
+      let nextEnd = end;
+      let found = false;
+      for (const entry of entries) {
+        const index = value.indexOf(entry[0], searchOffset);
+        if (index < 0 || index >= end || index > nextStart) continue;
+        found = true;
+        if (index < nextStart) {
+          nextStart = index;
+          nextEnd = index + entry[0].length;
+        } else {
+          nextEnd = Math.max(nextEnd, index + entry[0].length);
+        }
+      }
+      if (!found) break;
+      overlapping = true;
+      end = Math.max(end, nextEnd);
+      searchOffset = nextStart + 1;
+    }
+
+    yield { start, end, replacement, overlapping };
+    offset = end;
+  }
+};
+const redactValues = (value, replacements, maxBytes) => {
+  let offset = 0;
+  let result = '';
+  let bytes = 0;
+  const append = (part) => {
+    bytes += Buffer.byteLength(part);
+    if (bytes > maxBytes) return false;
+    result += part;
+    return true;
+  };
+  for (const range of replacementRanges(value, replacements)) {
+    if (
+      !append(value.slice(offset, range.start)) ||
+      !append('*'.repeat(Math.min(3, range.end - range.start)))
+    ) {
+      return undefined;
+    }
+    offset = range.end;
+  }
+  return append(value.slice(offset)) ? result : undefined;
+};
+const protectValues = (value, replacements, maxBytes) => {
+  let offset = 0;
+  let result = '';
+  let bytes = 0;
+  const append = (part) => {
+    bytes += Buffer.byteLength(part);
+    if (bytes > maxBytes) return false;
+    result += part;
+    return true;
+  };
+  for (const range of replacementRanges(value, replacements)) {
+    // Full-secret markers cannot losslessly encode overlapping secret values.
+    if (
+      range.overlapping ||
+      !append(value.slice(offset, range.start)) ||
+      !append(range.replacement)
+    ) {
+      return undefined;
+    }
+    offset = range.end;
+  }
+  return append(value.slice(offset)) ? result : undefined;
+};
 const runnerValueLimit = 2 * 1024 * 1024;
 const markerReplacements = Object.entries(secretMap).map(([marker, binding]) => [
   marker,
@@ -571,7 +668,7 @@ const publicSecretReplacements = secretReplacements.map(([secret]) => [
   boundedMask(secret),
 ]);
 const protectSecrets = (value, maxBytes) =>
-  replaceValues(value, secretReplacements, maxBytes);
+  protectValues(value, secretReplacements, maxBytes);
 const decodeCommandValue = (value) => value
   .replace(/%0D/gi, '\\r')
   .replace(/%0A/gi, '\\n')
@@ -631,7 +728,7 @@ const sanitizeLog = (value, masks, maxBytes) => {
       return line.slice(0, line.length - line.trimStart().length) + '::add-mask::***';
     })
     .join('\\n');
-  return replaceValues(
+  return redactValues(
     withoutCommands,
     [
       ...masks.map((mask) => [mask, boundedMask(mask)]),

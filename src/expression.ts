@@ -13,6 +13,9 @@ export type ExpressionStatus = {
 export type ExpressionEvaluationOptions = {
   status?: Partial<ExpressionStatus>;
   hashFiles?: (...patterns: string[]) => string;
+};
+
+export type InterpolationOptions = ExpressionEvaluationOptions & {
   maxOutputBytes?: number;
   transformExpressionResult?: (value: string) => string;
 };
@@ -98,7 +101,7 @@ export function evaluateExpression(
 export function interpolate(
   value: unknown,
   contexts: ExpressionContext,
-  options: ExpressionEvaluationOptions = {}
+  options: InterpolationOptions = {}
 ): unknown {
   if (typeof value === 'string') {
     const matches = findExpressions(value);
@@ -149,7 +152,7 @@ export function interpolate(
 export function interpolateString(
   value: string,
   contexts: ExpressionContext,
-  options: ExpressionEvaluationOptions = {}
+  options: InterpolationOptions = {}
 ): string {
   return interpolateMatches(value, findExpressions(value), contexts, options);
 }
@@ -166,6 +169,43 @@ export function hasFunctionCall(
       names.has(token.lexeme.toLowerCase()) &&
       tokens[index + 1]?.type === TokenType.LEFT_PAREN
   );
+}
+
+/** Find named function calls only inside workflow expression-bearing values. */
+export function containsExpressionFunctionCall(
+  value: unknown,
+  names: ReadonlySet<string>,
+  options: { bareExpressionKeys?: ReadonlySet<string> } = {}
+): boolean {
+  const visit = (candidate: unknown, bareExpression = false): boolean => {
+    if (typeof candidate === 'string') {
+      try {
+        if (bareExpression && hasFunctionCall(candidate, names)) {
+          return true;
+        }
+        return findExpressions(candidate).some((match) => {
+          try {
+            return hasFunctionCall(match.expression, names);
+          } catch {
+            return false;
+          }
+        });
+      } catch {
+        return false;
+      }
+    }
+    if (Array.isArray(candidate)) {
+      return candidate.some((item) => visit(item));
+    }
+    if (!isPlainRecord(candidate)) {
+      return false;
+    }
+    return Object.entries(candidate).some(([key, item]) =>
+      visit(item, options.bareExpressionKeys?.has(key) ?? false)
+    );
+  };
+
+  return visit(value);
 }
 
 function evaluateExpressionData(
@@ -329,7 +369,7 @@ function interpolateMatches(
   value: string,
   matches: ExpressionMatch[],
   contexts: ExpressionContext,
-  options: ExpressionEvaluationOptions
+  options: InterpolationOptions
 ): string {
   if (matches.length === 0) {
     return value;

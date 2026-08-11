@@ -8,25 +8,88 @@ import {
 import type { CiBindings } from '@cloudflare/ci/worker';
 import type { WorkflowEvent, WorkflowStep } from 'cloudflare:workers';
 import { readPushedCommitRange, type PushedCommitRange } from './changed-paths';
+import { normalizeWorkflowInput } from './compatibility';
 import { GitHubWorkflowRunError } from './errors';
 import { executeGitHubAction } from './executor';
 import { loadGitHubAction, validateWorkflowPath } from './load';
+import { reportWorkflowRun } from './logging';
+import { validateImportOptions } from './options';
+import { utf8Prefix } from './text';
 import type {
   CompatibilityWarning,
   GitHubWorkflowExecutionResult,
   GitHubWorkflowRunResult,
-  ImportGitHubActionOptions,
+  ImportGitHubWorkflowOptions,
+  ParsedGitHubWorkflow,
 } from './types';
 
-export function importGitHubAction<TBindings extends CiBindings = CiBindings>(
-  workflowPath: string,
-  options: ImportGitHubActionOptions<TBindings> = {}
-) {
-  validateWorkflowPath(workflowPath);
+type WorkflowLoader = (
+  ci: CiContext,
+  maxLogBytes: number,
+  snapshotRetentionSeconds: number | undefined
+) => Promise<Awaited<ReturnType<typeof loadGitHubAction>>>;
 
-  return class GitHubActionWorkflow extends CIWorkflow<
+export type GitHubWorkflowInstance<TBindings extends object = CiBindings> =
+  CIWorkflow<CloudflareArtifacts, CiBindings & TBindings> & {
+    run(
+      event: WorkflowEvent<CiWorkflowPayload<CloudflareArtifacts>>,
+      step: WorkflowStep
+    ): Promise<GitHubWorkflowExecutionResult>;
+  };
+
+export type GitHubWorkflowClass<TBindings extends object = CiBindings> = {
+  readonly workflowPath: string;
+  getProvider: typeof CIWorkflow.getProvider;
+  new (
+    ...args: ConstructorParameters<
+      typeof CIWorkflow<CloudflareArtifacts, CiBindings & TBindings>
+    >
+  ): GitHubWorkflowInstance<TBindings>;
+};
+
+export function importGitHubWorkflow<TBindings extends object = CiBindings>(
+  workflowPath: string,
+  options: ImportGitHubWorkflowOptions<TBindings> = {}
+): GitHubWorkflowClass<TBindings> {
+  validateWorkflowPath(workflowPath);
+  const validatedOptions = validateImportOptions(options);
+  return createWorkflowClass(
+    workflowPath,
+    validatedOptions,
+    (ci, maxLogBytes, ttl) =>
+      loadGitHubAction(ci, workflowPath, maxLogBytes, ttl)
+  );
+}
+
+/** @deprecated Use `importGitHubWorkflow`. */
+export const importGitHubAction = importGitHubWorkflow;
+
+/**
+ * Define a workflow from a generated or programmatically constructed parsed
+ * model. Unlike `importGitHubWorkflow`, this does not read the YAML file from
+ * the pushed repository or spend a Sandbox runner on loading it.
+ */
+export function defineGitHubWorkflow<TBindings extends object = CiBindings>(
+  definition: ParsedGitHubWorkflow,
+  options: ImportGitHubWorkflowOptions<TBindings> = {}
+): GitHubWorkflowClass<TBindings> {
+  const validatedOptions = validateImportOptions(options);
+  const normalized = normalizeWorkflowInput({ parsed: definition });
+  return createWorkflowClass(normalized.path, validatedOptions, async (ci) => ({
+    ...normalized,
+    source: '',
+    runner: ci,
+  }));
+}
+
+function createWorkflowClass<TBindings extends object>(
+  workflowPath: string,
+  options: ImportGitHubWorkflowOptions<TBindings>,
+  load: WorkflowLoader
+): GitHubWorkflowClass<TBindings> {
+  return class GitHubWorkflow extends CIWorkflow<
     CloudflareArtifacts,
-    TBindings
+    CiBindings & TBindings
   > {
     static readonly workflowPath = workflowPath;
     private executionResult: GitHubWorkflowRunResult | undefined;
@@ -41,13 +104,22 @@ export function importGitHubAction<TBindings extends CiBindings = CiBindings>(
         'provider' in event.payload
           ? undefined
           : readPushedCommitRange(event.payload.payload);
-      await super.run(event, step);
-      return {
-        conclusion: 'success',
-        result:
+      try {
+        await super.run(event, step);
+        const result =
           this.executionResult ??
-          ignoredEventResult(workflowPath, options.name, event.payload),
-      };
+          ignoredEventResult(
+            workflowPath,
+            options.name,
+            event.payload,
+            event.instanceId
+          );
+        await this.report(step, event, result);
+        return { conclusion: 'success', result };
+      } catch (error) {
+        await this.report(step, event, this.executionResult, { value: error });
+        throw error;
+      }
     }
 
     protected override async pipeline(
@@ -55,9 +127,8 @@ export function importGitHubAction<TBindings extends CiBindings = CiBindings>(
       _step: WorkflowStep,
       ci: CiContext
     ): Promise<void> {
-      const loaded = await loadGitHubAction(
+      const loaded = await load(
         ci,
-        workflowPath,
         options.maxLogBytes ?? 1024 * 1024,
         options.snapshotRetentionSeconds
       );
@@ -73,13 +144,36 @@ export function importGitHubAction<TBindings extends CiBindings = CiBindings>(
         throw new GitHubWorkflowRunError(result);
       }
     }
+
+    private async report(
+      step: WorkflowStep,
+      event: WorkflowEvent<CiWorkflowPayload<CloudflareArtifacts>>,
+      result?: GitHubWorkflowRunResult,
+      caughtError?: Readonly<{ value: unknown }>
+    ): Promise<void> {
+      const source = normalizedEventFields(event.payload);
+      await reportWorkflowRun(step, options.logger, {
+        workflowInstanceId: event.instanceId,
+        cloudflareWorkflowName: event.workflowName,
+        workflowName: options.name ?? workflowPath,
+        workflowPath,
+        owner: source.owner,
+        repository: source.repository,
+        ref: source.ref,
+        sha: source.sha,
+        durationMs: Date.now() - event.timestamp.getTime(),
+        result,
+        caughtError,
+      });
+    }
   };
 }
 
 export function ignoredEventResult(
   path: string,
   configuredName: string | undefined,
-  payload: Readonly<CiWorkflowPayload<CloudflareArtifacts>>
+  payload: Readonly<CiWorkflowPayload<CloudflareArtifacts>>,
+  workflowInstanceId = ''
 ): GitHubWorkflowRunResult {
   const normalized = normalizedEventFields(payload);
   const deletion = isArtifactsRefDeletion(payload);
@@ -99,6 +193,7 @@ export function ignoredEventResult(
     path: publicPath,
   };
   return {
+    workflowInstanceId: boundedMetadata(workflowInstanceId),
     workflow: { name, path: publicPath },
     event: {
       name: 'push',
@@ -128,10 +223,7 @@ function isArtifactsRefDeletion(
 }
 
 function boundedMetadata(value: string): string {
-  const bytes = new TextEncoder().encode(value);
-  return bytes.byteLength <= 4096
-    ? value
-    : new TextDecoder().decode(bytes.slice(0, 4096));
+  return utf8Prefix(value, 4096);
 }
 
 function normalizedEventFields(

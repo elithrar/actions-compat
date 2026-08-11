@@ -1,0 +1,52 @@
+name: Workers SDK changed-path check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/local-explorer-ui/**'
+      - 'packages/miniflare/src/workers/local-explorer/**'
+      - 'fixtures/worker-with-resources/**'
+      - 'fixtures/shared/**'
+
+jobs:
+  local-explorer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Filter changed paths
+        id: changes
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            relevant:
+              - 'packages/local-explorer-ui/**'
+              - 'packages/miniflare/src/workers/local-explorer/**'
+              - 'fixtures/worker-with-resources/**'
+              - 'fixtures/shared/**'
+
+      - uses: actions/setup-node@v7
+        if: steps.changes.outputs.relevant == 'true'
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        if: steps.changes.outputs.relevant == 'true'
+        with:
+          version: 10
+
+      - name: Install dependencies
+        if: steps.changes.outputs.relevant == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Local Explorer UI
+        if: steps.changes.outputs.relevant == 'true'
+        run: pnpm --filter @cloudflare/local-explorer-ui check:type
+
+      - name: Record path-filter decision
+        if: always()
+        env:
+          RELEVANT: ${{ steps.changes.outputs.relevant }}
+        run: |
+          echo "Relevant paths changed: $RELEVANT" >> "$GITHUB_STEP_SUMMARY"

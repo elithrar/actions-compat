@@ -7,6 +7,7 @@ import {
   parseDocument,
 } from 'yaml';
 import type { ParsedNode } from 'yaml';
+import { utf8Prefix } from './text';
 
 export const MAX_YAML_ISSUES = 100;
 export const MAX_YAML_STRUCTURE_TOKENS = 64_000;
@@ -215,13 +216,5 @@ function boundedIssues(issues: BoundedYamlIssue[]): BoundedYamlIssue[] {
 }
 
 function boundedText(value: string, maxBytes: number): string {
-  if (
-    value.length <= maxBytes &&
-    new TextEncoder().encode(value).byteLength <= maxBytes
-  ) {
-    return value;
-  }
-  return new TextDecoder().decode(
-    new TextEncoder().encode(value.slice(0, maxBytes)).slice(0, maxBytes)
-  );
+  return utf8Prefix(value, maxBytes);
 }
