@@ -7,6 +7,7 @@ your repository.
 | Example                                                  | Source                                 | What it demonstrates                                                                |
 | -------------------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------- |
 | [`basic`](./basic)                                       | Minimal project                        | A deployable Worker, checkout, Node and pnpm setup, lint, and tests.                |
+| [`hono-api`](./hono-api)                                 | Hono                                   | POST endpoints for JSON compatibility reports and generated TypeScript.             |
 | [`matrix-needs`](./matrix-needs)                         | GitHub workflow syntax                 | Matrices, `needs`, outputs, conditions, and a local composite action.               |
 | [`github-docs-node`](./github-docs-node)                 | GitHub Node.js documentation           | A conventional npm test matrix that passes strict compatibility review.             |
 | [`github-docs-services`](./github-docs-services)         | GitHub service-container documentation | An intentionally blocked review fixture for PostgreSQL services.                    |
