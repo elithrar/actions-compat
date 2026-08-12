@@ -2528,6 +2528,40 @@ describe('executeGitHubAction', () => {
     expect(script).toContain('sub(/^(nodejs|node)[[:space:]]+v?/, "")');
   });
 
+  it('installs the requested Bun version inside the workspace', async () => {
+    const harness = createRunnerHarness();
+
+    await runWorkflow(
+      {
+        name: 'Bun setup',
+        on: 'push',
+        jobs: {
+          setup: {
+            'runs-on': 'ubuntu-latest',
+            steps: [
+              {
+                uses: 'oven-sh/setup-bun@v2',
+                with: { 'bun-version': 'latest' },
+              },
+            ],
+          },
+        },
+      },
+      harness.runner
+    );
+
+    const call = harness.calls[0]!;
+    expect(childEnvironment(call)).toMatchObject({
+      ACTIONS_COMPAT_BUN_VERSION: 'latest',
+    });
+    expect(originalScript(call)).toContain(
+      'npm install --no-audit --no-fund --prefix "$ac_prefix" "bun@$ac_version"'
+    );
+    expect(originalScript(call)).toContain(
+      'printf \'%s\\n\' "$ac_prefix/node_modules/.bin" >> "$GITHUB_PATH"'
+    );
+  });
+
   it('uses pnpm manifest precedence and warns for complex run_install', async () => {
     const complex = '- cwd: packages/example';
     const harness = createRunnerHarness();

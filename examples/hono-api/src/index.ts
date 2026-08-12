@@ -43,18 +43,10 @@ app.post('/generate', async (context) => {
     ...exportName,
   });
 
-  return context.body(
-    executableWorkflowSource(
-      generated.code,
-      exportName.exportName ?? 'workflow',
-      unsupported.unsupported
-    ),
-    200,
-    {
-      'Content-Disposition': 'attachment; filename="workflow.ts"',
-      'Content-Type': 'text/typescript; charset=utf-8',
-    }
-  );
+  return context.body(generated.code, 200, {
+    'Content-Disposition': 'attachment; filename="workflow.ts"',
+    'Content-Type': 'text/typescript; charset=utf-8',
+  });
 });
 
 app.onError((error, context) => {
@@ -88,33 +80,7 @@ function queryUnsupported(unsupported: string | undefined): {
 function queryExportName(exportName: string | undefined): {
   exportName?: string;
 } {
-  if (exportName === 'CI') {
-    throw new HTTPException(400, {
-      message: "exportName 'CI' is reserved for the executable Workflow class",
-    });
-  }
   return exportName === undefined ? {} : { exportName };
-}
-
-function executableWorkflowSource(
-  definitionCode: string,
-  definitionName: string,
-  unsupported: 'warn' | 'error' | undefined
-): string {
-  const typeImport =
-    "import type { ParsedGitHubWorkflow } from 'actions-compat';";
-  const runtimeImports = [
-    "import { defineGitHubWorkflow, type ParsedGitHubWorkflow } from 'actions-compat';",
-    "export { CiSandbox } from 'actions-compat/worker';",
-  ].join('\n');
-  const code = definitionCode.replace(typeImport, runtimeImports);
-  if (code === definitionCode) {
-    throw new Error('Generated workflow source is missing its type import');
-  }
-  const options =
-    unsupported === undefined ? '' : `, { unsupported: '${unsupported}' }`;
-
-  return `${code}\nexport const CI = defineGitHubWorkflow(${definitionName}${options});\n`;
 }
 
 export default app;

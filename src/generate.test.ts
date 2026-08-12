@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { transformSync } from 'esbuild';
@@ -29,7 +30,7 @@ jobs:
 `;
 
 describe('generateWorkflow', () => {
-  it('emits a normalized editable definition from source or parsed input', () => {
+  it('emits an explicit native CIWorkflow from source or parsed input', () => {
     const path = '.github/workflows/generated.yml';
     const parsed = parseGitHubWorkflow(source, path);
     const fromSource = generateWorkflow(
@@ -46,22 +47,33 @@ describe('generateWorkflow', () => {
       push: { branches: ['main'] },
     });
     expect(fromSource.code).toContain(
-      "import type { ParsedGitHubWorkflow } from 'actions-compat';"
+      "import { CIWorkflow, type CiContext, type CiParams, type CloudflareArtifacts, type CloudflareWorkflowEvent, type CloudflareWorkflowStep } from 'actions-compat';"
     );
-    expect(fromSource.code).toContain('export const generatedWorkflow = {');
-    expect(fromSource.code).toContain('satisfies ParsedGitHubWorkflow;');
+    expect(fromSource.code).toContain(
+      "export { CiSandbox } from 'actions-compat/worker';"
+    );
+    expect(fromSource.code).not.toContain("from '@cloudflare/ci'");
+    expect(fromSource.code).toContain(
+      'export class generatedWorkflow extends CIWorkflow<CloudflareArtifacts>'
+    );
+    expect(fromSource.code).toContain("fetch: () => new Response('Not Found'");
+    expect(fromSource.code).toContain('protected async pipeline(');
+    expect(fromSource.code).toContain('await ci.runner({');
+    expect(fromSource.code).toContain('pnpm test');
+    expect(fromSource.code).not.toContain('ParsedGitHubWorkflow');
+    expect(fromSource.code).not.toContain('defineGitHubWorkflow');
     expect(fromSource.code.endsWith('\n')).toBe(true);
     expectValidTypescript(fromSource.code);
   });
 
-  it('quotes hostile values and emits __proto__ as a computed property', () => {
+  it('quotes hostile values without injecting TypeScript declarations', () => {
     const hostile = '";\nexport const injected = true;\n//';
     const parsed: ParsedGitHubWorkflow = {
       path: '.github/workflows/hostile.yml',
       workflow: {
         name: hostile,
         on: 'push',
-        env: { ['__proto__']: hostile },
+        env: { HOSTILE: hostile },
         jobs: {
           build: {
             'runs-on': 'ubuntu-latest',
@@ -74,15 +86,12 @@ describe('generateWorkflow', () => {
 
     const generated = generateWorkflow({ parsed });
 
-    expect(generated.code).toContain(
-      `["__proto__"]: ${JSON.stringify(hostile)}`
-    );
     expect(generated.code).toContain(JSON.stringify(hostile));
     expect(generated.code).not.toContain('\nexport const injected = true;\n');
     expectValidTypescript(generated.code);
   });
 
-  it('preserves YAML special numeric scalar values in generated TypeScript', () => {
+  it('converts YAML environment scalars to runner environment strings', () => {
     const generated = generateWorkflow(`
 on: push
 env:
@@ -93,12 +102,14 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    steps:
+      - run: printenv NAN POSITIVE NEGATIVE NEGATIVE_ZERO
 `);
 
-    expect(generated.code).toContain('Number.NaN');
-    expect(generated.code).toContain('Number.POSITIVE_INFINITY');
-    expect(generated.code).toContain('Number.NEGATIVE_INFINITY');
-    expect(generated.code).toContain('"NEGATIVE_ZERO": -0');
+    expect(generated.code).toContain('"NAN": "NaN"');
+    expect(generated.code).toContain('"POSITIVE": "Infinity"');
+    expect(generated.code).toContain('"NEGATIVE": "-Infinity"');
+    expect(generated.code).toContain('"NEGATIVE_ZERO": "0"');
     expectValidTypescript(generated.code);
   });
 
@@ -225,12 +236,10 @@ jobs:
   it('includes the requested unsupported policy in the generated report', () => {
     const generated = generateWorkflow(
       `
-on: push
+on: [push, pull_request]
 jobs:
   build:
-    runs-on: custom-runner
-    steps:
-      - uses: example/remote-action@v1
+    runs-on: ubuntu-latest
 `,
       { unsupported: 'error' }
     );
@@ -239,17 +248,239 @@ jobs:
     expect(generated.report.findings).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          code: 'RUNNER_OS_EMULATED',
-          behavior: 'error',
-          severity: 'error',
-        }),
-        expect.objectContaining({
-          code: 'REMOTE_ACTION_UNSUPPORTED',
+          code: 'WORKFLOW_EVENT_UNSUPPORTED',
           behavior: 'error',
           severity: 'error',
         }),
       ])
     );
+  });
+
+  it('rejects constructs that cannot be lowered to native CI code', () => {
+    expect(() =>
+      generateWorkflow(`
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: example/remote-action@v1
+`)
+    ).toThrow(
+      expect.objectContaining({
+        code: 'INVALID_OPTION',
+        option: 'workflow.jobs.build.steps.0.uses',
+      })
+    );
+  });
+
+  it('preserves job dependencies while parallelizing root jobs', () => {
+    const generated = generateWorkflow(`
+on: push
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pnpm lint
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pnpm test
+  deploy:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - run: pnpm deploy
+`);
+
+    expect(generated.code).toContain('const job0 = runJob0();');
+    expect(generated.code).toContain('const job1 = runJob1();');
+    expect(generated.code).toContain(
+      'const job2 = Promise.all([job0, job1]).then(() => runJob2());'
+    );
+    expectValidTypescript(generated.code);
+  });
+
+  it('keeps branch and tag filters independent when both are present', () => {
+    const generated = generateWorkflow(`
+on:
+  push:
+    branches: [main]
+    tags: [stable]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm test
+`);
+
+    expect(generated.code).not.toContain(
+      "if (event.payload.trigger === 'tag') return;"
+    );
+    expect(generated.code).not.toContain(
+      "if (event.payload.trigger === 'push') return;"
+    );
+    expect(generated.code).toContain(
+      "event.payload.trigger === 'push' && (event.payload.branch"
+    );
+    expect(generated.code).toContain(
+      "event.payload.trigger === 'tag' && (event.payload.tag"
+    );
+  });
+
+  it('uses GitHub-compatible implicit and explicit Bash pipeline semantics', () => {
+    const implicit = generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          false | true
+          echo implicit-reached
+`);
+    const explicit = generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          false | true
+          echo explicit-unreachable
+`);
+
+    expect(runGeneratedCommand(implicit.code)).toContain('implicit-reached');
+    expect(() => runGeneratedCommand(explicit.code)).toThrow(
+      'Command failed: bash'
+    );
+    expect(generatedCommand(implicit.code)).toContain('bash -e -c');
+    expect(generatedCommand(implicit.code)).not.toContain('-eo pipefail');
+    expect(generatedCommand(explicit.code)).toContain(
+      'bash --noprofile --norc -eo pipefail -c'
+    );
+  });
+
+  it('continues after a failed explicit Bash step when configured', () => {
+    const generated = generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          false | true
+          echo unreachable
+        continue-on-error: true
+      - run: echo next
+`);
+
+    expect(runGeneratedCommand(generated.code)).toContain('next');
+    expect(generatedCommand(generated.code)).toContain('} || true\n# Step 2');
+  });
+
+  it('collapses multiline step names before emitting shell comments', () => {
+    const generated = generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: |-
+          label
+          echo injected
+        run: echo actual
+`);
+    const command = generatedCommand(generated.code);
+
+    expect(command).toContain('# Step 1: label echo injected');
+    expect(command).not.toContain('# Step 1: label\necho injected');
+    expect(runGeneratedCommand(generated.code).trim()).toBe('actual');
+  });
+
+  it.each([
+    'GITHUB_ENV',
+    'GITHUB_PATH',
+    'GITHUB_OUTPUT',
+    'GITHUB_STEP_SUMMARY',
+  ])('rejects unsupported %s command-file semantics', (commandFile) => {
+    expect(() =>
+      generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo value >> "$${commandFile}"
+`)
+    ).toThrow(
+      expect.objectContaining({
+        code: 'INVALID_OPTION',
+        option: 'workflow.jobs.test.steps.0.run',
+      })
+    );
+  });
+
+  it('rejects command-file names passed through environment indirection', () => {
+    expect(() =>
+      generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          COMMAND_FILE_NAME: GITHUB_ENV
+        run: echo value >> "\${!COMMAND_FILE_NAME}"
+`)
+    ).toThrow(
+      expect.objectContaining({
+        code: 'INVALID_OPTION',
+        option: 'workflow.jobs.test.steps.0.env.COMMAND_FILE_NAME',
+      })
+    );
+  });
+
+  it('rejects setup-node selectors that npm cannot resolve', () => {
+    expect(() =>
+      generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+`)
+    ).toThrow(
+      expect.objectContaining({
+        code: 'INVALID_OPTION',
+        option: 'workflow.jobs.test.steps.0.with.node-version',
+      })
+    );
+  });
+
+  it.each([
+    ['workflow.jobs.build.runs-on', 'runs-on: windows-latest'],
+    [
+      'workflow.jobs.build.timeout-minutes',
+      'runs-on: ubuntu-latest\ntimeout-minutes: 30',
+    ],
+    [
+      'workflow.jobs.build.steps.0.shell',
+      'runs-on: ubuntu-latest\nsteps:\n  - run: echo ok\n    shell: sh',
+    ],
+  ])('rejects a lossy native lowering at %s', (option, jobConfiguration) => {
+    const indented = jobConfiguration
+      .split('\n')
+      .map((line) => `    ${line}`)
+      .join('\n');
+    expect(() =>
+      generateWorkflow(`on: push\njobs:\n  build:\n${indented}\n`)
+    ).toThrow(expect.objectContaining({ option }));
   });
 
   it.each([
@@ -324,4 +555,18 @@ function expectValidTypescript(code: string): void {
   expect(() =>
     transformSync(code, { loader: 'ts', format: 'esm', target: 'es2022' })
   ).not.toThrow();
+}
+
+function generatedCommand(code: string): string {
+  const match = code.match(/\n        command: ("(?:\\.|[^"\\])*")/);
+  if (!match?.[1]) {
+    throw new Error('Generated workflow does not contain a runner command');
+  }
+  return JSON.parse(match[1]) as string;
+}
+
+function runGeneratedCommand(code: string): string {
+  return execFileSync('bash', ['-c', generatedCommand(code)], {
+    encoding: 'utf8',
+  });
 }

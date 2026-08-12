@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -134,13 +135,16 @@ try {
     join(temporaryDirectory, 'package'),
     join(modules, 'actions-compat')
   );
-  const temporaryModules = join(temporaryDirectory, 'node_modules');
-  const consumerDependencies = new Set([
-    ...Object.keys(packageJson.dependencies),
-    '@cloudflare/workers-types',
-  ]);
-  for (const dependency of consumerDependencies) {
-    linkInstalledPackage(dependency, temporaryModules);
+  const packageModules = join(temporaryDirectory, 'package', 'node_modules');
+  mkdirSync(packageModules, { recursive: true });
+  for (const dependency of Object.keys(packageJson.dependencies)) {
+    linkInstalledPackage(dependency, packageModules);
+  }
+  linkInstalledPackage('@cloudflare/workers-types', modules);
+  if (existsSync(join(modules, '@cloudflare', 'ci'))) {
+    throw new Error(
+      'Packed consumer smoke test unexpectedly hoisted @cloudflare/ci'
+    );
   }
   writeFileSync(
     join(consumer, 'package.json'),
@@ -148,7 +152,8 @@ try {
   );
   writeFileSync(
     join(consumer, 'smoke.mjs'),
-    `import {
+    `import { writeFileSync } from 'node:fs';
+import {
   ActionsCompatConfigurationError,
   generateWorkflow,
   reviewGitHubWorkflow,
@@ -157,9 +162,10 @@ try {
 const source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo ok\\n';
 const generated = generateWorkflow({ source, path: '.github/workflows/ci.yml' });
 const report = reviewGitHubWorkflow({ source, path: '.github/workflows/ci.yml' });
-if (!generated.code.includes('ParsedGitHubWorkflow') || report.status !== 'compatible') {
+if (!generated.code.includes('extends CIWorkflow') || !generated.code.includes('ci.runner({') || generated.code.includes('ParsedGitHubWorkflow') || report.status !== 'compatible') {
   throw new Error('Packed ESM generator smoke test failed');
 }
+writeFileSync(new URL('./generated-workflow.ts', import.meta.url), generated.code);
 try {
   generateWorkflow(source, { exportName: 'not-valid' });
   throw new Error('Expected invalid exportName to fail');
@@ -181,7 +187,7 @@ try {
 const source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo ok\\n';
 const generated = generateWorkflow({ source, path: '.github/workflows/ci.yml' });
 const report = reviewGitHubWorkflow({ source, path: '.github/workflows/ci.yml' });
-if (!generated.code.includes('ParsedGitHubWorkflow') || report.status !== 'compatible') {
+if (!generated.code.includes('extends CIWorkflow') || !generated.code.includes('ci.runner({') || generated.code.includes('ParsedGitHubWorkflow') || report.status !== 'compatible') {
   throw new Error('Packed CommonJS generator smoke test failed');
 }
 try {
@@ -257,7 +263,10 @@ export default {
     const generated = generateWorkflow(source);
     const report = reviewGitHubWorkflow(source);
     return Response.json({
-      generated: generated.code.includes('ParsedGitHubWorkflow'),
+      generated:
+        generated.code.includes('extends CIWorkflow') &&
+        generated.code.includes('ci.runner({') &&
+        !generated.code.includes('ParsedGitHubWorkflow'),
       status: report.status,
     });
   },
@@ -308,6 +317,23 @@ export default {
       2
     )}\n`
   );
+  const generatedWorkflowConfig = join(
+    consumer,
+    'wrangler.generated-workflow.jsonc'
+  );
+  writeFileSync(
+    generatedWorkflowConfig,
+    `${JSON.stringify(
+      {
+        name: 'actions-compat-generated-workflow-smoke',
+        main: 'generated-workflow.ts',
+        compatibility_date: '2026-08-12',
+        compatibility_flags: ['nodejs_compat'],
+      },
+      null,
+      2
+    )}\n`
+  );
   writeFileSync(
     join(consumer, 'tsconfig.json'),
     `${JSON.stringify(
@@ -341,10 +367,10 @@ export default {
           strict: true,
           skipLibCheck: true,
           noEmit: true,
-          types: ['@cloudflare/workers-types', 'node'],
+          types: ['@cloudflare/workers-types'],
           verbatimModuleSyntax: true,
         },
-        include: ['worker-consumer.ts'],
+        include: ['worker-consumer.ts', 'generated-workflow.ts'],
       },
       null,
       2
@@ -403,6 +429,23 @@ export default {
       runtimeWorkerConfig,
       '--outdir',
       join(temporaryDirectory, 'wrangler-runtime-bundle'),
+    ],
+    {
+      cwd: consumer,
+      env: wranglerEnvironment,
+      stdio: 'inherit',
+    }
+  );
+  execFileSync(
+    process.execPath,
+    [
+      wranglerCli,
+      'deploy',
+      '--dry-run',
+      '--config',
+      generatedWorkflowConfig,
+      '--outdir',
+      join(temporaryDirectory, 'wrangler-generated-workflow-bundle'),
     ],
     {
       cwd: consumer,

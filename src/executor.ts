@@ -1526,6 +1526,25 @@ class WorkflowExecutor<TBindings extends object> {
         stepEnvironment
       );
     }
+    if (action === 'oven-sh/setup-bun') {
+      this.warnUnsupportedInputs(
+        runtime,
+        stepId,
+        action,
+        inputs,
+        ['bun-version'],
+        'SETUP_BUN_INPUT_NOOP'
+      );
+      return this.executeCommand(
+        runtime,
+        step,
+        stepId,
+        name,
+        setupBunPlan(inputs),
+        contexts,
+        stepEnvironment
+      );
+    }
     if (action === 'pnpm/action-setup') {
       this.warnUnsupportedInputs(
         runtime,
@@ -4245,6 +4264,41 @@ printf 'node-version=%s\\n' "$(node -p 'process.versions.node')" >> "$GITHUB_OUT
     env: {
       ACTIONS_COMPAT_NODE_VERSION: inputs['node-version'] ?? '',
       ACTIONS_COMPAT_NODE_VERSION_FILE: inputs['node-version-file'] ?? '',
+    },
+    cwd: '.',
+    trustedAdapter: true,
+  };
+}
+
+function setupBunPlan(inputs: Record<string, string>): CommandPlan {
+  return {
+    script: `
+set -e
+ac_version="$ACTIONS_COMPAT_BUN_VERSION"
+if [ -z "$ac_version" ]; then
+  ac_version=latest
+fi
+ac_slug="$(printf '%s' "$ac_version" | tr -c 'A-Za-z0-9._-' '-')"
+ac_prefix="$ACTIONS_COMPAT_STATE_DIR/tools/bun-$ac_slug"
+if [ -L "$ac_prefix" ]; then
+  printf 'Invalid actions-compat Bun tool directory.\\n' >&2
+  exit 2
+fi
+mkdir -p "$ac_prefix"
+if [ "$(realpath -e -- "$ac_prefix")" != "$ac_prefix" ]; then
+  printf 'Invalid actions-compat Bun tool directory.\\n' >&2
+  exit 2
+fi
+if [ ! -x "$ac_prefix/node_modules/.bin/bun" ]; then
+  npm install --no-audit --no-fund --prefix "$ac_prefix" "bun@$ac_version"
+fi
+printf '%s\\n' "$ac_prefix/node_modules/.bin" >> "$GITHUB_PATH"
+export PATH="$ac_prefix/node_modules/.bin:$PATH"
+bun --version
+printf 'bun-version=%s\\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
+`.trim(),
+    env: {
+      ACTIONS_COMPAT_BUN_VERSION: inputs['bun-version'] ?? 'latest',
     },
     cwd: '.',
     trustedAdapter: true,

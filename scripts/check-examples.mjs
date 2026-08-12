@@ -13,7 +13,10 @@ const {
 const expectedStatuses = new Map([
   [
     'examples/basic/.github/workflows/actions.yml',
-    { status: 'compatible-with-warnings' },
+    {
+      status: 'compatible-with-warnings',
+      generationError: 'workflow.on.push.paths-ignore',
+    },
   ],
   [
     'examples/execa-review/.github/workflows/actions.yml',
@@ -24,27 +27,44 @@ const expectedStatuses = new Map([
         'GITHUB_SERVICE_ACTION_NOOP',
         'REMOTE_ACTION_UNSUPPORTED',
       ],
+      generationError: 'workflow.jobs.test.strategy',
     },
   ],
   [
     'examples/github-docs-node/.github/workflows/actions.yml',
-    { status: 'compatible-with-warnings' },
+    {
+      status: 'compatible-with-warnings',
+      generationError: 'workflow.jobs.test.strategy',
+    },
   ],
   [
     'examples/github-docs-services/.github/workflows/actions.yml',
-    { status: 'blocked', findings: ['JOB_SERVICES_NOOP'] },
+    {
+      status: 'blocked',
+      findings: ['JOB_SERVICES_NOOP'],
+      generationError: 'workflow.jobs.test.services',
+    },
   ],
   [
     'examples/matrix-needs/.github/workflows/actions.yml',
-    { status: 'compatible-with-warnings' },
+    {
+      status: 'compatible-with-warnings',
+      generationError: 'workflow.on.push.paths',
+    },
   ],
   [
     'examples/workers-sdk-paths-filter/.github/workflows/actions.yml',
-    { status: 'compatible-with-warnings' },
+    {
+      status: 'compatible-with-warnings',
+      generationError: 'workflow.on.push.paths',
+    },
   ],
   [
     'examples/zod-typescript-matrix/.github/workflows/actions.yml',
-    { status: 'compatible-with-warnings' },
+    {
+      status: 'compatible-with-warnings',
+      generationError: 'workflow.jobs.test.strategy',
+    },
   ],
 ]);
 
@@ -75,12 +95,34 @@ for (const path of workflowPaths) {
       throw new Error(`${path} no longer reports expected finding ${code}`);
     }
   }
-  const generated = generateWorkflow(
-    { source, path },
-    { unsupported: 'error' }
-  );
-  if (!generated.code.includes('satisfies ParsedGitHubWorkflow')) {
-    throw new Error(`${path} did not produce a TypeScript workflow definition`);
+  try {
+    const generated = generateWorkflow(
+      { source, path },
+      { unsupported: 'error' }
+    );
+    if (expected.generationError) {
+      throw new Error(
+        `${path} unexpectedly generated despite ${expected.generationError}`
+      );
+    }
+    for (const marker of [
+      'extends CIWorkflow',
+      'protected async pipeline(',
+      'ci.runner({',
+    ]) {
+      if (!generated.code.includes(marker)) {
+        throw new Error(`${path} did not generate native marker ${marker}`);
+      }
+    }
+  } catch (error) {
+    if (
+      !expected.generationError ||
+      typeof error !== 'object' ||
+      error === null ||
+      error.option !== expected.generationError
+    ) {
+      throw error;
+    }
   }
 }
 

@@ -175,8 +175,9 @@ declare module '*.yml' {
 ```
 
 Use `generateWorkflow()` from `actions-compat/generate` when you need editable
-TypeScript source and a static compatibility report instead of a Worker class.
-Given the same `actionsYaml` string, this call works in Workers or Node.js:
+native Cloudflare CI TypeScript source and a static compatibility report instead
+of the object-backed compatibility runtime. Given the same `actionsYaml` string,
+this call works in Workers or Node.js:
 
 ```ts
 import { generateWorkflow } from 'actions-compat/generate';
@@ -188,6 +189,11 @@ const generated = generateWorkflow(
 
 console.log(generated.report.status, generated.code);
 ```
+
+The generated module declares an explicit `CIWorkflow` subclass with a
+`pipeline()` method and concrete `ci.runner()` calls. Generation rejects
+constructs that cannot be lowered faithfully instead of serializing the GitHub
+workflow as an object or silently dropping behavior.
 
 Workflow secrets are injected only when mapped in the runtime options passed to
 `importGitHubWorkflow()`, `generateWorkflow()`, or `defineGitHubWorkflow()`.

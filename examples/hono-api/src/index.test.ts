@@ -12,7 +12,7 @@ jobs:
 `;
 
 describe('Hono generation API', () => {
-  it('returns an executable actions-compat Workflow module', async () => {
+  it('returns an explicit native Cloudflare CI Workflow module', async () => {
     const response = await app.request(
       'http://example.test/generate?path=.github/workflows/test.yml&unsupported=error&exportName=testWorkflow',
       { method: 'POST', body: source }
@@ -24,26 +24,31 @@ describe('Hono generation API', () => {
       'text/typescript; charset=utf-8'
     );
     expect(code).toContain(
-      "import { defineGitHubWorkflow, type ParsedGitHubWorkflow } from 'actions-compat';"
+      "import { CIWorkflow, type CiContext, type CiParams, type CloudflareArtifacts, type CloudflareWorkflowEvent, type CloudflareWorkflowStep } from 'actions-compat';"
     );
     expect(code).toContain(
       "export { CiSandbox } from 'actions-compat/worker';"
     );
-    expect(code).toContain('export const testWorkflow = {');
+    expect(code).not.toContain("from '@cloudflare/ci'");
     expect(code).toContain(
-      "export const CI = defineGitHubWorkflow(testWorkflow, { unsupported: 'error' });"
+      'export class testWorkflow extends CIWorkflow<CloudflareArtifacts>'
     );
+    expect(code).toContain("fetch: () => new Response('Not Found'");
+    expect(code).toContain('protected async pipeline(');
+    expect(code).toContain('await ci.runner({');
+    expect(code).toContain('npm test');
+    expect(code).not.toContain('defineGitHubWorkflow');
+    expect(code).not.toContain('ParsedGitHubWorkflow');
   });
 
-  it('reserves CI for the executable Workflow class', async () => {
-    const response = await app.request(
-      'http://example.test/generate?exportName=CI',
-      { method: 'POST', body: source }
-    );
-
-    expect(response.status).toBe(400);
-    await expect(response.json()).resolves.toEqual({
-      error: "exportName 'CI' is reserved for the executable Workflow class",
+  it('uses CI as the default exported Workflow class', async () => {
+    const response = await app.request('http://example.test/generate', {
+      method: 'POST',
+      body: source,
     });
+    const code = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(code).toContain('export class CI extends CIWorkflow');
   });
 });

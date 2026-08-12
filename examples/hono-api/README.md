@@ -2,8 +2,8 @@
 
 This Worker accepts a GitHub Actions workflow as the request body. `POST /review`
 returns the compatibility report as JSON. `POST /generate` returns a TypeScript
-module as `workflow.ts`. The module exports the editable parsed definition,
-`CiSandbox`, and an executable `CI` class created with `defineGitHubWorkflow()`.
+module as `workflow.ts`. The module exports `CiSandbox` and an editable native
+`CIWorkflow` subclass whose `pipeline()` contains concrete `ci.runner()` calls.
 
 Start the Worker from the repository root:
 
@@ -18,7 +18,7 @@ curl --data-binary @.github/workflows/build-test.yml \
   'http://localhost:8787/review?path=.github/workflows/build-test.yml&unsupported=error'
 ```
 
-Generate a named TypeScript export from the same workflow:
+Generate a named native Workflow class from the same workflow:
 
 ```sh
 curl --data-binary @.github/workflows/build-test.yml \
@@ -26,8 +26,13 @@ curl --data-binary @.github/workflows/build-test.yml \
   --output workflow.ts
 ```
 
-Both routes accept `path` and `unsupported=warn|error`. For generated modules,
-`unsupported` is also embedded in the executable Workflow options. `/generate`
-accepts `exportName` for the parsed definition. It must be a valid JavaScript
-identifier other than the reserved `CI` export. Request bodies are limited to 1
-MiB. Invalid workflow input or query parameters return a JSON error with status 400.
+Reproduce the deployed ask-bonk example end to end:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Cloudflare-Studio/ask-bonk/main/.github/workflows/test.yml | curl -fsS --data-binary @- 'https://actions-compat-hono-api.silverlock.workers.dev/generate?path=.github%2Fworkflows%2Ftest.yml&unsupported=error'
+```
+
+Both routes accept `path` and `unsupported=warn|error`. `/generate` also accepts
+`exportName` as the native class name and defaults it to `CI`. Native generation
+fails with a contextual 400 response when a GitHub construct cannot be lowered
+without changing its behavior. Request bodies are limited to 1 MiB.

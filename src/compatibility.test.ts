@@ -174,14 +174,23 @@ jobs:
         uses: actions/setup-node@v4
         with:
           cache: pnpm
+      - id: bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+          registry-url: https://registry.npmjs.org
       - id: hash
         run: echo "\${{ hashFiles ('**') }}"
 `);
 
     expect(findFinding(report.findings, 'CHECKOUT_INPUT_NOOP')).toBeDefined();
     expect(findFinding(report.findings, 'SETUP_NODE_CACHE_NOOP')).toBeDefined();
+    expect(
+      findFinding(report.findings, 'SETUP_BUN_ADAPTER_EMULATED')
+    ).toBeDefined();
+    expect(findFinding(report.findings, 'SETUP_BUN_INPUT_NOOP')).toBeDefined();
     expect(findFinding(report.findings, 'HASH_FILES_NOOP')).toBeDefined();
-    expect(report.summary['no-op']).toBe(3);
+    expect(report.summary['no-op']).toBe(4);
   });
 
   it('does not report function-like literal text as a hashFiles call', () => {

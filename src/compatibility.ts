@@ -378,6 +378,19 @@ function stepFindings(
     }
     return findings;
   }
+  if (action === 'oven-sh/setup-bun') {
+    findings.push(
+      adapterFinding('SETUP_BUN_ADAPTER_EMULATED', action, location),
+      ...unsupportedInputFindings(
+        step,
+        action,
+        ['bun-version'],
+        'SETUP_BUN_INPUT_NOOP',
+        location
+      )
+    );
+    return findings;
+  }
   if (action === 'pnpm/action-setup') {
     findings.push(
       adapterFinding('PNPM_SETUP_ADAPTER_EMULATED', action, location),

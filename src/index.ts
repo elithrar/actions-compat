@@ -12,6 +12,10 @@ export type {
 } from '@cloudflare/ci';
 export { CiSandbox } from '@cloudflare/ci/worker';
 export type { CiBindings, RunnerOptions } from '@cloudflare/ci/worker';
+export type {
+  WorkflowEvent as CloudflareWorkflowEvent,
+  WorkflowStep as CloudflareWorkflowStep,
+} from 'cloudflare:workers';
 
 export {
   ACTIONS_COMPAT_ERROR_CODES,
