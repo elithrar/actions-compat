@@ -8,7 +8,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - run: npm test
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun test
 `;
 
 describe('Hono generation API', () => {
@@ -24,7 +29,7 @@ describe('Hono generation API', () => {
       'text/typescript; charset=utf-8'
     );
     expect(code).toContain(
-      "import { CIWorkflow, type CiContext, type CiParams, type CloudflareArtifacts, type CloudflareWorkflowEvent, type CloudflareWorkflowStep } from 'actions-compat';"
+      '  CIWorkflow,\n  type CiContext,\n  type CiParams,\n  type CloudflareArtifacts,'
     );
     expect(code).toContain(
       "export { CiSandbox } from 'actions-compat/worker';"
@@ -35,8 +40,11 @@ describe('Hono generation API', () => {
     );
     expect(code).toContain("fetch: () => new Response('Not Found'");
     expect(code).toContain('protected async pipeline(');
-    expect(code).toContain('await ci.runner({');
-    expect(code).toContain('npm test');
+    expect(code).toContain('let workspace = await ci.runner({');
+    expect(code).toContain('workspace = await workspace.runner({');
+    expect(code).toContain('await workspace.runner({');
+    expect(code).toContain('bun install --frozen-lockfile');
+    expect(code).toContain('bun test');
     expect(code).not.toContain('defineGitHubWorkflow');
     expect(code).not.toContain('ParsedGitHubWorkflow');
   });

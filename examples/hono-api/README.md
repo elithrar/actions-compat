@@ -4,11 +4,13 @@ This Worker accepts a GitHub Actions workflow as the request body. `POST /review
 returns the compatibility report as JSON. `POST /generate` returns a TypeScript
 module as `workflow.ts`. The module exports `CiSandbox` and an editable native
 `CIWorkflow` subclass whose `pipeline()` contains concrete `ci.runner()` calls.
+Each executable source step gets a separate durable runner, and later steps
+restore the workspace snapshot produced by the preceding runner.
 
 Start the Worker from the repository root:
 
 ```sh
-pnpm exec wrangler dev --config examples/hono-api/wrangler.jsonc
+npx wrangler dev --config examples/hono-api/wrangler.jsonc
 ```
 
 Review a workflow and treat known runtime gaps as errors:

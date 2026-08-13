@@ -47,7 +47,7 @@ describe('generateWorkflow', () => {
       push: { branches: ['main'] },
     });
     expect(fromSource.code).toContain(
-      "import { CIWorkflow, type CiContext, type CiParams, type CloudflareArtifacts, type CloudflareWorkflowEvent, type CloudflareWorkflowStep } from 'actions-compat';"
+      '  CIWorkflow,\n  type CiContext,\n  type CiParams,\n  type CloudflareArtifacts,'
     );
     expect(fromSource.code).toContain(
       "export { CiSandbox } from 'actions-compat/worker';"
@@ -301,6 +301,120 @@ jobs:
     expectValidTypescript(generated.code);
   });
 
+  it('chains executable steps through durable workspace snapshots', () => {
+    const generated = generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Run tests
+        run: bun test
+`);
+    const commands = generatedCommands(generated.code);
+
+    expect(generated.code.match(/\bci\.runner\(\{/g)).toHaveLength(1);
+    expect(generated.code.match(/\bworkspace\.runner\(\{/g)).toHaveLength(2);
+    expect(generated.code).toContain('let workspace = await ci.runner({');
+    expect(generated.code).toContain('workspace = await workspace.runner({');
+    expect(generated.code).toContain('await workspace.runner({');
+    expect(commands).toHaveLength(3);
+    expect(commands[0]).toContain('bun@latest');
+    expect(commands[0]).not.toContain('bun install --frozen-lockfile');
+    expect(commands[1]).toContain('bun install --frozen-lockfile');
+    expect(commands[1]).not.toContain('bun test');
+    expect(commands[2]).toContain('bun test');
+    expect(commands[1]).toContain(
+      '/workspace/.actions-compat/tools/bun/node_modules/.bin'
+    );
+    expect(generated.code).toContain(
+      '// Step 1: actions/checkout@v4. Source checkout is provided by Cloudflare CI.'
+    );
+    expectValidTypescript(generated.code);
+  });
+
+  it('rejects checkout after an executable step', () => {
+    expect(() =>
+      generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo before-checkout
+      - uses: actions/checkout@v4
+`)
+    ).toThrow(
+      expect.objectContaining({
+        option: 'workflow.jobs.test.steps.1.uses',
+      })
+    );
+  });
+
+  it('maps a static working directory and per-step timeout to its runner', () => {
+    const generated = generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Package tests
+        working-directory: packages/example
+        timeout-minutes: 5
+        run: npm test
+`);
+
+    expect(generated.code).toContain('cwd: "packages/example"');
+    expect(generated.code).toContain('"timeout": 310000');
+    expect(generated.code).toContain('"commandTimeoutMs": 300000');
+    expect(generated.code).not.toContain('"retries"');
+  });
+
+  it.each([
+    ['workflow.jobs.test.steps.0.working-directory', '../outside'],
+    ['workflow.jobs.test.steps.0.working-directory', 'packages/../../outside'],
+    ['workflow.jobs.test.steps.0.working-directory', '/tmp'],
+  ])(
+    'rejects a native runner path outside the workspace at %s',
+    (option, cwd) => {
+      expect(() =>
+        generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - working-directory: ${cwd}
+        run: npm test
+`)
+      ).toThrow(expect.objectContaining({ option }));
+    }
+  );
+
+  it('rejects nonnumeric static step timeouts without coercion', () => {
+    expect(() =>
+      generateWorkflow(`
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - timeout-minutes: true
+        run: npm test
+`)
+    ).toThrow(
+      expect.objectContaining({
+        option: 'workflow.jobs.test.steps.0.timeout-minutes',
+      })
+    );
+  });
+
   it('keeps branch and tag filters independent when both are present', () => {
     const generated = generateWorkflow(`
 on:
@@ -377,8 +491,12 @@ jobs:
       - run: echo next
 `);
 
-    expect(runGeneratedCommand(generated.code)).toContain('next');
-    expect(generatedCommand(generated.code)).toContain('} || true\n# Step 2');
+    const commands = generatedCommands(generated.code);
+
+    expect(commands).toHaveLength(2);
+    expect(runCommand(commands[0] ?? '')).toBe('');
+    expect(runCommand(commands[1] ?? '')).toContain('next');
+    expect(commands[0]).toContain('} || true');
   });
 
   it('collapses multiline step names before emitting shell comments', () => {
@@ -393,10 +511,8 @@ jobs:
           echo injected
         run: echo actual
 `);
-    const command = generatedCommand(generated.code);
-
-    expect(command).toContain('# Step 1: label echo injected');
-    expect(command).not.toContain('# Step 1: label\necho injected');
+    expect(generated.code).toContain('// Step 1: label echo injected');
+    expect(generated.code).not.toContain('// Step 1: label\necho injected');
     expect(runGeneratedCommand(generated.code).trim()).toBe('actual');
   });
 
@@ -558,15 +674,25 @@ function expectValidTypescript(code: string): void {
 }
 
 function generatedCommand(code: string): string {
-  const match = code.match(/\n        command: ("(?:\\.|[^"\\])*")/);
-  if (!match?.[1]) {
+  const command = generatedCommands(code)[0];
+  if (command === undefined) {
     throw new Error('Generated workflow does not contain a runner command');
   }
-  return JSON.parse(match[1]) as string;
+  return command;
+}
+
+function generatedCommands(code: string): string[] {
+  return [...code.matchAll(/\n        command: ("(?:\\.|[^"\\])*")/g)].map(
+    (match) => JSON.parse(match[1] ?? '""') as string
+  );
 }
 
 function runGeneratedCommand(code: string): string {
-  return execFileSync('bash', ['-c', generatedCommand(code)], {
+  return runCommand(generatedCommand(code));
+}
+
+function runCommand(command: string): string {
+  return execFileSync('bash', ['-c', command], {
     encoding: 'utf8',
   });
 }

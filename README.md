@@ -191,9 +191,16 @@ console.log(generated.report.status, generated.code);
 ```
 
 The generated module declares an explicit `CIWorkflow` subclass with a
-`pipeline()` method and concrete `ci.runner()` calls. Generation rejects
-constructs that cannot be lowered faithfully instead of serializing the GitHub
-workflow as an object or silently dropping behavior.
+`pipeline()` method. Each executable GitHub step becomes its own durable
+Cloudflare CI runner. Later steps chain from the preceding `CiRunnerResult`, so
+each successful step persists a workspace snapshot and becomes an independent
+retry and recovery boundary. Jobs without dependencies still run in parallel,
+and `needs` preserves job ordering.
+
+Generation rejects constructs that cannot be lowered faithfully instead of
+serializing the GitHub workflow as an object or silently dropping behavior. See
+[Native TypeScript generation](./docs/generation.md) for the execution model,
+lowering rules, and generated-code contract.
 
 Workflow secrets are injected only when mapped in the runtime options passed to
 `importGitHubWorkflow()`, `generateWorkflow()`, or `defineGitHubWorkflow()`.
@@ -248,6 +255,8 @@ verifies its expected strict-review status and blocker codes.
   warnings, and logging.
 - [Configuration](./docs/configuration.md): import options, bindings, secrets,
   masking, retention, and log limits.
+- [Native TypeScript generation](./docs/generation.md): durable runner
+  boundaries, snapshot lineage, lowering rules, and generated-code guarantees.
 
 ## License
 
