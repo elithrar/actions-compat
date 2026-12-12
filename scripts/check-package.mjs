@@ -39,10 +39,10 @@ const generatorRuntimeEntries = [
   'package/dist/generate/index.cjs',
 ];
 const thirdPartyLicenseMarkers = [
-  '@actions/expressions@0.3.61',
-  '@actions/workflow-parser@0.3.61',
+  '@actions/expressions@0.3.62',
+  '@actions/workflow-parser@0.3.62',
   'cronstrue@2.59.0',
-  'yaml@2.9.0',
+  'yaml@2.9.1',
   'Copyright GitHub',
   'Copyright (c) 2017 Brady Holt',
   'Copyright Eemeli Aro <eemeli@gmail.com>',
