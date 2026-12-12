@@ -774,10 +774,10 @@ class WorkflowExecutor<TBindings extends object> {
         }
         nextIndex += 1;
         const value = combinations[index] ?? {};
-        // Each worker serializes its own matrix queue while workers run together.
-        // oxlint-disable-next-line eslint/no-await-in-loop
         let result: GitHubJobResult;
         try {
+          // Each worker serializes its own matrix queue while workers run together.
+          // oxlint-disable-next-line eslint/no-await-in-loop
           result = await this.runJobInstance(
             jobId,
             job,
@@ -1013,10 +1013,10 @@ class WorkflowExecutor<TBindings extends object> {
 
     const steps: GitHubStepResult[] = [];
     for (const [index, step] of (job.steps ?? []).entries()) {
-      // GitHub steps share ordered environment, outputs, paths, and status.
-      // oxlint-disable-next-line eslint/no-await-in-loop
       let executed: ExecutedStep;
       try {
+        // GitHub steps share ordered environment, outputs, paths, and status.
+        // oxlint-disable-next-line eslint/no-await-in-loop
         executed = await this.executeStep(runtime, step, index, '');
       } catch (error) {
         throw contextualizeValidationError(error, {
@@ -2413,10 +2413,10 @@ class WorkflowExecutor<TBindings extends object> {
         compositeTimeoutMinutes,
         remainingTimeoutMs / 60_000
       );
-      // Composite steps use the same ordered state contract as job steps.
-      // oxlint-disable-next-line eslint/no-await-in-loop
       let executed: ExecutedStep;
       try {
+        // Composite steps use the same ordered state contract as job steps.
+        // oxlint-disable-next-line eslint/no-await-in-loop
         executed = await this.executeStep(
           nested,
           nestedStep,
