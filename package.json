@@ -1,6 +1,6 @@
 {
   "name": "actions-compat",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "GitHub Actions workflow compatibility for Cloudflare CI",
   "type": "module",
   "license": "Apache-2.0",
@@ -68,13 +68,13 @@
     "@typescript/typescript6": "6.0.2",
     "esbuild": "0.28.2",
     "hono": "4.13.24",
-    "oxfmt": "0.82.0",
-    "oxlint": "1.97.0",
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
     "rollup": "4.70.2",
     "rollup-plugin-dts": "6.5.1",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vitest": "5.1.2",
-    "wrangler": "4.173.1"
+    "wrangler": "4.177.0"
   },
   "engines": {
     "node": "^20.0.0 || >=22.0.0"
