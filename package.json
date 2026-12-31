@@ -67,7 +67,7 @@
     "@cloudflare/workers-types": "5.20261209.1",
     "@typescript/typescript6": "6.0.2",
     "esbuild": "0.28.2",
-    "hono": "4.13.24",
+    "hono": "4.13.26",
     "oxfmt": "0.85.0",
     "oxlint": "1.100.0",
     "rollup": "4.70.2",
